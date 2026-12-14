@@ -11,14 +11,18 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.config import settings
 from src.pipeline import RAGPipeline
-from src.security import check_prompt_security
+from src.security import check_prompt_security, sanitize_error_message
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv"}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+
 app = FastAPI(
-    title="Production Hybrid RAG Engine API",
-    description="REST & SSE Streaming API for Document Grounded Hybrid Q&A",
-    version="1.0.0",
+    title="Advanced Production Hybrid RAG Engine API",
+    description="Open-source REST & SSE Streaming API for document-grounded hybrid Q&A.",
+    version="1.1.0",
+    license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
 )
 
 app.add_middleware(
@@ -40,10 +44,11 @@ def get_safe_data_path(user_input_path: str) -> str:
     Extracts the basename and matches it strictly against verified files present in DATA_DIR.
     """
     clean_name = os.path.basename(user_input_path.strip())
-    if not clean_name or not clean_name.lower().endswith(".pdf"):
+    ext = os.path.splitext(clean_name)[1].lower()
+    if not clean_name or ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid document path. Only PDF files located in data/ are accessible.",
+            detail="Invalid document path. Supported formats in data/: .pdf, .txt, .md, .csv, .tsv.",
         )
 
     if os.path.isdir(DATA_DIR):
@@ -94,6 +99,7 @@ class QueryResponse(BaseModel):
     answer: str
     sources: list[SourceItem]
     doc_id: str
+    cached: bool = False
 
 
 class DocumentInfo(BaseModel):
@@ -133,6 +139,9 @@ def healthcheck():
         "embedding_model": settings.EMBEDDING_MODEL,
         "chroma_dir": settings.CHROMA_DB_DIR,
         "loaded_documents": len(_PIPELINE_REGISTRY),
+        "supported_formats": sorted(SUPPORTED_EXTENSIONS),
+        "adaptive_retrieval": settings.ENABLE_ADAPTIVE_RETRIEVAL,
+        "query_cache": settings.ENABLE_QUERY_CACHE,
     }
 
 
@@ -156,15 +165,24 @@ def list_documents():
 async def upload_document(file: UploadFile = File(...)):
     raw_filename = file.filename or "upload.pdf"
     clean_name = re.sub(r"[^a-zA-Z0-9_\-\. ]", "_", os.path.basename(raw_filename))
-    if not clean_name.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    ext = os.path.splitext(clean_name)[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file format. Allowed formats: .pdf, .txt, .md, .csv, .tsv.",
+        )
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(contents) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds maximum 50 MB upload limit.")
 
     os.makedirs(DATA_DIR, exist_ok=True)
     destination_path = os.path.normpath(os.path.join(DATA_DIR, clean_name))
     if not destination_path.startswith(DATA_DIR):
         raise HTTPException(status_code=400, detail="Security error: Invalid target destination.")
 
-    contents = await file.read()
     with open(destination_path, "wb") as f:
         f.write(contents)
 
@@ -179,8 +197,8 @@ async def upload_document(file: UploadFile = File(...)):
             chunks=pipeline.metrics.get("chunks_created", 0),
         )
     except Exception as exc:
-        logger.exception("Failed to process uploaded PDF")
-        raise HTTPException(status_code=500, detail=f"Failed to process PDF: {exc}")
+        logger.exception("Failed to process uploaded document")
+        raise HTTPException(status_code=500, detail=f"Failed to process document: {sanitize_error_message(exc)}")
 
 
 @app.post("/query", response_model=QueryResponse)
@@ -188,7 +206,12 @@ def query_document(req: QueryRequest):
     pipeline = _get_or_create_pipeline(req.doc_id, req.document_path)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
 
-    res = pipeline.generate_answer(req.question, history_dicts)
+    try:
+        res = pipeline.generate_answer(req.question, history_dicts)
+    except Exception as exc:
+        logger.exception("Query execution failed")
+        raise HTTPException(status_code=502, detail=f"Query failed: {sanitize_error_message(exc)}")
+
     sources = [
         SourceItem(
             file=s["file"],
@@ -204,6 +227,7 @@ def query_document(req: QueryRequest):
         answer=res["answer"],
         sources=sources,
         doc_id=pipeline.doc_id,
+        cached=bool(res.get("cached", False)),
     )
 
 

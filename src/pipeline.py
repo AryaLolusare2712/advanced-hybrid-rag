@@ -134,6 +134,40 @@ class RAGPipeline:
             streaming=True,
         )
 
+    def _get_active_llm(self) -> Any:
+        if isinstance(self.llm, ChatGroq) and getattr(self.llm, "temperature", None) != settings.TEMPERATURE:
+            self.llm = self._build_llm()
+        return self.llm
+
+    def _cache_key(self, user_query: str) -> str:
+        return (
+            f"{user_query.strip()}||top_n={settings.RERANK_TOP_N}"
+            f"|temp={settings.TEMPERATURE:.2f}|adaptive={int(settings.ENABLE_ADAPTIVE_RETRIEVAL)}"
+        )
+
+    def get_cached_answer(self, user_query: str, chat_history: list[dict] | None = None) -> dict[str, Any] | None:
+        cache = getattr(self, "cache", self._shared_cache)
+        doc_id = getattr(self, "doc_id", "default")
+        if not (settings.ENABLE_QUERY_CACHE and not chat_history and cache is not None):
+            return None
+        cached = cache.get(doc_id, self._cache_key(user_query))
+        if cached is not None:
+            cached_res = dict(cached)
+            cached_res["cached"] = True
+            return cached_res
+        return None
+
+    def store_cached_answer(
+        self,
+        user_query: str,
+        res: dict[str, Any],
+        chat_history: list[dict] | None = None,
+    ) -> None:
+        cache = getattr(self, "cache", self._shared_cache)
+        doc_id = getattr(self, "doc_id", "default")
+        if settings.ENABLE_QUERY_CACHE and not chat_history and cache is not None:
+            cache.set(doc_id, self._cache_key(user_query), res)
+
     def _format_docs(self, docs: list[Any]) -> str:
         formatted = []
         for document in docs:
@@ -175,14 +209,18 @@ class RAGPipeline:
         if not query or not str(query).strip():
             return []
 
+        from src.retriever import apply_query_retrieval_settings
+
         search_query = self.condense_query(query, chat_history) if chat_history else query.strip()
         sub_queries = decompose_query(search_query)
 
         start = perf_counter()
+        dense_w, sparse_w = apply_query_retrieval_settings(self.retriever, search_query)
         if len(sub_queries) > 1:
             all_results: list[Any] = []
             seen_texts: set[str] = set()
             for sub_q in sub_queries:
+                dense_w, sparse_w = apply_query_retrieval_settings(self.retriever, sub_q)
                 sub_hits = self.retriever.invoke(sub_q)
                 for doc in sub_hits:
                     content_sig = doc.page_content.strip()[:100]
@@ -194,7 +232,22 @@ class RAGPipeline:
             results = self.retriever.invoke(search_query)
 
         elapsed_ms = (perf_counter() - start) * 1000
-        logger.info("retrieval query='%s' hits=%s elapsed_ms=%.2f", search_query, len(results), elapsed_ms)
+        self.last_retrieval_meta = {
+            "search_query": search_query,
+            "sub_queries": sub_queries,
+            "dense_weight": dense_w,
+            "sparse_weight": sparse_w,
+            "retrieval_ms": round(elapsed_ms, 2),
+        }
+        logger.info(
+            "retrieval query='%s' weights=(%.2f/%.2f) sub_queries=%s hits=%s elapsed_ms=%.2f",
+            search_query,
+            dense_w,
+            sparse_w,
+            len(sub_queries),
+            len(results),
+            elapsed_ms,
+        )
         return results
 
     def stream_answer(
@@ -210,7 +263,8 @@ class RAGPipeline:
             return
 
         formatted_context = self._format_docs(retrieved_docs)
-        chain = QA_SYSTEM_PROMPT | self.llm | StrOutputParser()
+        llm = self._get_active_llm()
+        chain = QA_SYSTEM_PROMPT | llm | StrOutputParser()
 
         start = perf_counter()
         streamed_response = ""
@@ -233,15 +287,10 @@ class RAGPipeline:
         chat_history: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Synchronous end-to-end generation returning answer text and source metadata."""
-        cache = getattr(self, "cache", self._shared_cache)
-        doc_id = getattr(self, "doc_id", "default")
-        if settings.ENABLE_QUERY_CACHE and not chat_history and cache is not None:
-            cached = cache.get(doc_id, user_query)
-            if cached is not None:
-                logger.info("Serving query='%s' from semantic cache", user_query)
-                cached_res = dict(cached)
-                cached_res["cached"] = True
-                return cached_res
+        cached_res = self.get_cached_answer(user_query, chat_history)
+        if cached_res is not None:
+            logger.info("Serving query='%s' from semantic cache", user_query)
+            return cached_res
 
         retrieved_docs = self.retrieve_chunks(user_query, chat_history)
         if not retrieved_docs:
@@ -265,7 +314,8 @@ class RAGPipeline:
             )
 
         formatted_context = self._format_docs(retrieved_docs)
-        chain = QA_SYSTEM_PROMPT | self.llm | StrOutputParser()
+        llm = self._get_active_llm()
+        chain = QA_SYSTEM_PROMPT | llm | StrOutputParser()
         answer = chain.invoke({"context": formatted_context, "question": user_query})
 
         res = {
@@ -275,7 +325,6 @@ class RAGPipeline:
             "query": user_query,
             "cached": False,
         }
-        if settings.ENABLE_QUERY_CACHE and not chat_history and cache is not None:
-            cache.set(doc_id, user_query, res)
+        self.store_cached_answer(user_query, res, chat_history)
 
         return res

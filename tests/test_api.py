@@ -25,11 +25,18 @@ def test_list_documents_empty():
     assert response.json() == []
 
 
-def test_upload_rejects_non_pdf():
-    files = {"file": ("notes.txt", b"plain text", "text/plain")}
+def test_upload_rejects_unsupported_extension():
+    files = {"file": ("payload.exe", b"binary data", "application/octet-stream")}
     response = client.post("/upload", files=files)
     assert response.status_code == 400
-    assert "Only PDF files" in response.json()["detail"]
+    assert "Unsupported file format" in response.json()["detail"]
+
+
+def test_upload_rejects_empty_file():
+    files = {"file": ("empty.txt", b"", "text/plain")}
+    response = client.post("/upload", files=files)
+    assert response.status_code == 400
+    assert "empty" in response.json()["detail"].lower()
 
 
 def test_query_endpoint_with_mock_pipeline():

@@ -10,10 +10,10 @@ This document outlines our supported versions, vulnerability reporting process, 
 
 Security updates and patches are actively maintained for the following versions:
 
-| Version | Supported          | Status |
-| ------- | ------------------ | ------ |
-| `main`  | :white_check_mark: | Active development & latest security patches |
-| `< 1.0` | :x:                | Unsupported — please upgrade to `main` |
+| Version | Status | Notes |
+| ------- | ------ | ----- |
+| `main` | Supported | Active development and latest security patches |
+| `< 1.0` | Unsupported | Please upgrade to `main` |
 
 ---
 

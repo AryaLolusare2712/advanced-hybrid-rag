@@ -1,6 +1,8 @@
+from unittest.mock import MagicMock
+
 from src.ingest import DocumentIngestor
-from src.pipeline import QueryCache, decompose_query
-from src.retriever import compute_adaptive_weights
+from src.pipeline import QueryCache, RAGPipeline, decompose_query
+from src.retriever import apply_query_retrieval_settings, compute_adaptive_weights
 
 
 def test_load_text_document(tmp_path):
@@ -87,3 +89,37 @@ def test_decompose_query():
 
     single_query = "What was the total revenue?"
     assert decompose_query(single_query) == [single_query]
+
+
+def test_apply_query_retrieval_settings_updates_ensemble_and_compressor():
+    from langchain_core.documents import Document
+
+    from src.retriever import BM25RetrieverAdapter, EnsembleRetriever
+
+    docs = [Document(page_content="Acme Q4 revenue was $12.5M.")]
+    bm25_a = BM25RetrieverAdapter(docs, k=2)
+    bm25_b = BM25RetrieverAdapter(docs, k=2)
+    ensemble = EnsembleRetriever(retrievers=[bm25_a, bm25_b], weights=[0.5, 0.5])
+
+    mock_compressor = MagicMock()
+    mock_compressor.top_n = 4
+    wrapper = MagicMock()
+    wrapper.base_retriever = ensemble
+    wrapper.base_compressor = mock_compressor
+
+    d_w, s_w = apply_query_retrieval_settings(wrapper, "What was Q4 2025 total revenue of $12.5M?")
+    assert (d_w, s_w) == (0.3, 0.7)
+    assert ensemble.weights == [0.3, 0.7]
+
+
+def test_pipeline_scoped_cache_helper():
+    pipeline = object.__new__(RAGPipeline)
+    pipeline.doc_id = "doc_cache_test"
+    pipeline.cache = QueryCache()
+
+    payload = {"answer": "Cached $12.5M [Page 1].", "sources": [], "retrieved_chunks": [], "query": "Revenue?"}
+    pipeline.store_cached_answer("Revenue?", payload)
+    hit = pipeline.get_cached_answer("revenue?")
+    assert hit is not None
+    assert hit["cached"] is True
+    assert hit["answer"] == "Cached $12.5M [Page 1]."

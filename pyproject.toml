@@ -1,3 +1,26 @@
+[project]
+name = "advanced-hybrid-rag"
+version = "1.1.0"
+description = "Open-source production Hybrid RAG engine combining BM25, isolated ChromaDB, FlashRank reranking, and Groq streaming with FastAPI and Streamlit."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Shashank", email = "shashanksingh631@gmail.com" }]
+keywords = ["rag", "hybrid-search", "bm25", "chromadb", "flashrank", "groq", "langchain", "fastapi", "streamlit"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app/"
+Repository = "https://github.com/ShashankS1011/advanced-hybrid-rag"
+Issues = "https://github.com/ShashankS1011/advanced-hybrid-rag/issues"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = [".venv", "venv", "chroma_db", ".git", "__pycache__", "data", "build", "dist"]

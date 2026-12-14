@@ -128,13 +128,20 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    st.subheader("Retrieval Tuning")
+    st.subheader("Retrieval & Cache Tuning")
     adaptive_retrieval = st.toggle(
         "Adaptive Hybrid Tuning",
         value=settings.ENABLE_ADAPTIVE_RETRIEVAL,
         help="Dynamically tilts search weights toward BM25 for numeric/table questions or toward dense vector embeddings for conceptual summaries.",
     )
     settings.ENABLE_ADAPTIVE_RETRIEVAL = adaptive_retrieval
+
+    enable_cache = st.toggle(
+        "Semantic Query Cache",
+        value=settings.ENABLE_QUERY_CACHE,
+        help="Caches repeated standalone questions in memory for instant sub-millisecond answers without consuming API quota.",
+    )
+    settings.ENABLE_QUERY_CACHE = enable_cache
 
     rerank_top_n = st.slider(
         "Rerank Top Chunks",
@@ -175,15 +182,16 @@ with st.sidebar:
         st.rerun()
 
     st.markdown("---")
-    st.subheader("Architecture Details")
+    st.subheader("About & Open Source")
     st.markdown(
         """
-    * **Ingestion:** PyMuPDF + Markdown Tables + Multi-Format
-    * **Embeddings:** all-MiniLM-L6-v2 (CPU Optimized)
-    * **Hybrid Retrieval:** BM25 (Lexical) + Chroma (Vector)
+    * **License:** MIT Open Source
+    * **Ingestion:** PyMuPDF Tables + Multi-Format
+    * **Embeddings:** all-MiniLM-L6-v2 (CPU)
+    * **Hybrid Search:** BM25 + Isolated ChromaDB
     * **Reranking:** FlashRank ms-marco-TinyBERT
-    * **Query Optimization:** Decomposition & Caching
-    * **Generation:** Groq Streaming (llama-3.1-8b-instant)
+    * **Generation:** Groq (llama-3.1-8b-instant)
+    * **Repository:** [GitHub](https://github.com/ShashankS1011/advanced-hybrid-rag)
     """
     )
 
@@ -220,11 +228,34 @@ def get_pipeline(path: str, content_hash: str):
     return RAGPipeline(path)
 
 
-# --- Main Application Header ---
+# --- Main Application Header & About ---
 st.title("Advanced Production Hybrid RAG Engine")
 st.caption(
-    "High-precision document Q&A combining BM25 keyword search, Chroma vector embeddings, FlashRank reranking, and Groq streaming."
+    "Open-source document Q&A combining BM25 keyword search, isolated ChromaDB vector embeddings, FlashRank cross-encoder reranking, and Groq streaming."
 )
+
+with st.expander("About This Open-Source Engine", expanded=False):
+    about_col1, about_col2 = st.columns(2)
+    with about_col1:
+        st.markdown(
+            """
+            **Pipeline Architecture**
+            - **Table-Aware Ingestion:** Parses `.pdf`, `.txt`, `.md`, `.csv`, and `.tsv` files with SHA-256 collection isolation.
+            - **Adaptive Hybrid Retrieval:** Dynamically balances sparse BM25 lexical search and dense ChromaDB embeddings per query.
+            - **Cross-Encoder Reranking:** Rescores candidate chunks via FlashRank (`ms-marco-TinyBERT-L-2-v2`) before generation.
+            - **Query Optimization:** Supports conversational condensation, compound query decomposition, and semantic caching.
+            """
+        )
+    with about_col2:
+        st.markdown(
+            """
+            **Security, API & Open Source**
+            - **Multi-Layered Guardrails:** Blocks prompt injections, enforces rate limits/session quotas, and redacts sensitive secrets.
+            - **Dual Deployment:** Runs via Streamlit UI or decoupled FastAPI REST & SSE server (`/upload`, `/query`, `/stream`).
+            - **License:** MIT Open Source License.
+            - **Links:** [GitHub Repository](https://github.com/ShashankS1011/advanced-hybrid-rag) | [Contributing Guide](https://github.com/ShashankS1011/advanced-hybrid-rag/blob/main/CONTRIBUTING.md) | [Security Policy](https://github.com/ShashankS1011/advanced-hybrid-rag/blob/main/SECURITY.md)
+            """
+        )
 
 if not active_key:
     st.warning(
@@ -272,6 +303,17 @@ elif doc_path and os.path.exists(doc_path):
         for message in st.session_state.messages:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
+                if message.get("telemetry"):
+                    st.caption(message["telemetry"])
+                if message.get("sources"):
+                    with st.expander("Inspect Re-ranked Search Chunks & FlashRank Relevance Scores"):
+                        for idx, s in enumerate(message["sources"], 1):
+                            st.markdown(
+                                f"**Chunk #{idx} | `{s['file']}` | Page {s['page']} | Relevance Score: `{s['score']}`**"
+                            )
+                            snippet_text = s["text"][:350] + "..." if len(s["text"]) > 350 else s["text"]
+                            st.caption(snippet_text)
+                            st.divider()
 
         # Determine if a prompt was triggered via button or input
         user_query = None
@@ -336,40 +378,81 @@ elif doc_path and os.path.exists(doc_path):
 
             with st.chat_message("assistant"):
                 try:
-                    with st.spinner("Retrieving candidates and reranking with FlashRank..."):
-                        docs = pipeline.retrieve_chunks(user_query, st.session_state.messages[:-1])
+                    prior_history = st.session_state.messages[:-1]
+                    req_start = time.time()
+                    cached_res = pipeline.get_cached_answer(user_query, prior_history)
 
-                    if not docs:
-                        no_results = "No relevant chunks were found for that question. Try rephrasing it or adjust retrieval settings."
-                        st.warning(no_results)
-                        st.session_state.messages.append({"role": "assistant", "content": no_results})
-                        st.stop()
-
-                    sources_info = []
-                    for doc in docs:
-                        file_name = doc.metadata.get("source_file", "Document")
-                        page_num = doc.metadata.get("page_number", "N/A")
-                        score = getattr(doc, "relevance_score", None)
-                        sources_info.append(
+                    if cached_res is not None:
+                        full_answer = cached_res["answer"]
+                        st.markdown(full_answer)
+                        gen_elapsed = time.time() - req_start
+                        sources_info = [
                             {
-                                "file": file_name,
-                                "page": page_num,
-                                "score": f"{score:.4f}" if score is not None else "N/A",
-                                "text": doc.page_content,
+                                "file": s.get("file", "Document"),
+                                "page": s.get("page", "N/A"),
+                                "score": f"{s['score']:.4f}" if isinstance(s.get("score"), (int, float)) else "N/A",
+                                "text": s.get("text", ""),
                             }
+                            for s in cached_res.get("sources", [])
+                        ]
+                        cache_label = "Hit (Instant)"
+                        retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
+                    else:
+                        with st.spinner("Retrieving candidates and reranking with FlashRank..."):
+                            docs = pipeline.retrieve_chunks(user_query, prior_history)
+
+                        if not docs:
+                            no_results = "No relevant chunks were found for that question. Try rephrasing it or adjust retrieval settings."
+                            st.warning(no_results)
+                            st.session_state.messages.append({"role": "assistant", "content": no_results})
+                            st.stop()
+
+                        sources_info = []
+                        structured_sources = []
+                        for doc in docs:
+                            file_name = doc.metadata.get("source_file", "Document")
+                            page_num = doc.metadata.get("page_number", "N/A")
+                            score = getattr(doc, "relevance_score", None)
+                            sources_info.append(
+                                {
+                                    "file": file_name,
+                                    "page": page_num,
+                                    "score": f"{score:.4f}" if isinstance(score, (int, float)) else "N/A",
+                                    "text": doc.page_content,
+                                }
+                            )
+                            structured_sources.append(
+                                {
+                                    "file": file_name,
+                                    "page": page_num if isinstance(page_num, int) else 1,
+                                    "score": score,
+                                    "text": doc.page_content,
+                                }
+                            )
+
+                        response_generator = pipeline.stream_answer(
+                            user_query,
+                            docs,
+                            prior_history,
                         )
+                        full_answer = st.write_stream(response_generator)
+                        gen_elapsed = time.time() - req_start
 
-                    gen_start = time.time()
-                    response_generator = pipeline.stream_answer(
-                        user_query,
-                        docs,
-                        st.session_state.messages[:-1],
-                    )
-                    full_answer = st.write_stream(response_generator)
-                    gen_elapsed = time.time() - gen_start
-
-                    usage_tracker["count"] += 1
-                    st.session_state.session_queries = session_count + 1
+                        pipeline.store_cached_answer(
+                            user_query,
+                            {
+                                "answer": str(full_answer).strip(),
+                                "sources": structured_sources,
+                                "retrieved_chunks": docs,
+                                "query": user_query,
+                                "cached": False,
+                            },
+                            prior_history,
+                        )
+                        usage_tracker["count"] += 1
+                        st.session_state.session_queries = session_count + 1
+                        cache_label = "Miss"
+                        retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
 
                     pages = sorted({s["page"] for s in sources_info if s["page"] != "N/A"})
                     pages_str = ", ".join([f"Page {p}" for p in pages])
@@ -381,11 +464,16 @@ elif doc_path and os.path.exists(doc_path):
                         else "\n\n**Sources:** `Document` (N/A)"
                     )
                     st.markdown(citation_footer)
-                    adaptive_status = "Active" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Disabled"
-                    st.caption(
-                        f"Response Latency: {gen_elapsed:.2f}s | Chunks Reranked: {len(sources_info)} | "
-                        f"Adaptive Retrieval: {adaptive_status}"
+
+                    d_w = retrieval_meta.get("dense_weight", settings.DENSE_WEIGHT)
+                    s_w = retrieval_meta.get("sparse_weight", settings.SPARSE_WEIGHT)
+                    sub_q_count = len(retrieval_meta.get("sub_queries", [user_query]))
+                    adaptive_status = "Active" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Static"
+                    telemetry_line = (
+                        f"Latency: {gen_elapsed:.2f}s | Cache: {cache_label} | Chunks: {len(sources_info)} | "
+                        f"Hybrid ({adaptive_status}): Dense {d_w:.1f} / Sparse {s_w:.1f} | Sub-queries: {sub_q_count}"
                     )
+                    st.caption(telemetry_line)
 
                     with st.expander("Inspect Re-ranked Search Chunks & FlashRank Relevance Scores"):
                         for idx, s in enumerate(sources_info, 1):
@@ -400,6 +488,8 @@ elif doc_path and os.path.exists(doc_path):
                         {
                             "role": "assistant",
                             "content": full_answer + citation_footer,
+                            "sources": sources_info,
+                            "telemetry": telemetry_line,
                         }
                     )
                 except Exception as exc:
@@ -410,8 +500,8 @@ elif doc_path and os.path.exists(doc_path):
 
     except Exception as exc:
         logger.exception("Error initializing the RAG pipeline")
-        st.error(f"Error initializing the RAG pipeline: {exc}")
+        st.error(f"Error initializing the RAG pipeline: {sanitize_error_message(exc)}")
 elif not active_key:
     pass
 else:
-    st.info("Please upload a PDF document in the sidebar to begin.")
+    st.info("Please upload a supported document (.pdf, .txt, .md, .csv, .tsv) in the sidebar to begin.")

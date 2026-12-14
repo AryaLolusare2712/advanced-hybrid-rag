@@ -76,6 +76,24 @@ def compute_adaptive_weights(
     return default_dense, default_sparse
 
 
+def apply_query_retrieval_settings(retriever: Any, query: str) -> tuple[float, float]:
+    """Dynamically updates ensemble weights and reranker top_n for the given query when supported."""
+    if settings.ENABLE_ADAPTIVE_RETRIEVAL and query:
+        d_weight, s_weight = compute_adaptive_weights(query, settings.DENSE_WEIGHT, settings.SPARSE_WEIGHT)
+    else:
+        d_weight, s_weight = settings.DENSE_WEIGHT, settings.SPARSE_WEIGHT
+
+    base_retriever = getattr(retriever, "base_retriever", retriever)
+    if isinstance(base_retriever, EnsembleRetriever):
+        base_retriever.weights = [d_weight, s_weight]
+
+    compressor = getattr(retriever, "base_compressor", None)
+    if compressor is not None and isinstance(getattr(compressor, "top_n", None), int):
+        compressor.top_n = max(1, int(settings.RERANK_TOP_N))
+
+    return d_weight, s_weight
+
+
 class BM25RetrieverAdapter(BaseRetriever):
     """A lightweight BM25 retriever with score-based filtering."""
 
