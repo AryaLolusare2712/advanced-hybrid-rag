@@ -1,7 +1,7 @@
 [project]
 name = "advanced-hybrid-rag"
-version = "1.1.0"
-description = "Open-source production Hybrid RAG engine combining BM25, isolated ChromaDB, FlashRank reranking, and Groq streaming with FastAPI and Streamlit."
+version = "1.2.0"
+description = "Open-source production Hybrid RAG engine combining BM25, isolated ChromaDB, FlashRank reranking, and Groq/Ollama streaming with FastAPI and Streamlit."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

@@ -425,7 +425,7 @@ with st.sidebar:
         """
         <div class="brand-box">
             <p class="brand-title">Hybrid RAG Studio</p>
-            <p class="brand-subtitle">v1.1.0 | MIT Open Source</p>
+            <p class="brand-subtitle">v1.2.0 | MIT Open Source</p>
         </div>
         """,
         unsafe_allow_html=True,
