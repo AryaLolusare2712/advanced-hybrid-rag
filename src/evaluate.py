@@ -6,8 +6,6 @@ from dataclasses import asdict, dataclass
 from time import perf_counter
 from typing import Any
 
-from langchain_classic.retrievers import EnsembleRetriever
-
 logger = logging.getLogger(__name__)
 
 
@@ -231,6 +229,8 @@ def _score_retrieved_docs(
 
 def compare_retrieval_strategies(pdf_path: str, top_k: int = 4) -> dict[str, Any]:
     """Benchmarks Dense-Only vs Static Hybrid vs Adaptive Hybrid + FlashRank on real PDF chunks."""
+    from langchain_classic.retrievers import EnsembleRetriever
+
     from src.config import settings
     from src.ingest import DocumentIngestor
     from src.retriever import HybridRetrieverBuilder, apply_query_retrieval_settings

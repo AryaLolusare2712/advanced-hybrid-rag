@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import logging
 import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Ensure modern SQLite3 on Linux / Streamlit Community Cloud for ChromaDB
 try:
@@ -11,8 +13,6 @@ try:
     sys.modules["sqlite3"] = sys.modules.pop("pysqlite3")
 except ImportError:
     pass
-
-from langchain_chroma import Chroma
 
 try:
     from langchain.retrievers import ContextualCompressionRetriever, EnsembleRetriever
@@ -25,10 +25,12 @@ except ImportError:
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
-from langchain_huggingface import HuggingFaceEmbeddings
 from rank_bm25 import BM25Okapi
 
 from src.config import settings
+
+if TYPE_CHECKING:
+    from langchain_huggingface import HuggingFaceEmbeddings
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +167,8 @@ class HybridRetrieverBuilder:
     @classmethod
     def _get_or_create_embeddings(cls) -> HuggingFaceEmbeddings:
         if cls._embeddings_cache is None:
+            from langchain_huggingface import HuggingFaceEmbeddings
+
             cls._embeddings_cache = HuggingFaceEmbeddings(
                 model_name=settings.EMBEDDING_MODEL,
                 model_kwargs={"device": settings.DEVICE},
@@ -174,6 +178,8 @@ class HybridRetrieverBuilder:
 
     def _build_dense_retriever(self):
         """Initializes Chroma Vector Store for semantic search with isolated collection."""
+        from langchain_chroma import Chroma
+
         vectorstore = Chroma.from_documents(
             documents=self.documents,
             embedding=self.embeddings,

@@ -4,7 +4,6 @@ import os
 import re
 from pathlib import Path
 
-import pymupdf as fitz
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -78,6 +77,8 @@ class DocumentIngestor:
 
     def load_pdf(self, file_path: str | os.PathLike[str]) -> list[Document]:
         """Loads a PDF and returns page-level documents with table extraction and metadata."""
+        import pymupdf as fitz
+
         resolved_path = os.path.normpath(str(file_path))
         path = Path(resolved_path)
         if not path.is_file():
