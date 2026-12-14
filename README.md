@@ -7,7 +7,6 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
-[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app/)
 
 An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.csv`, `.tsv`).
 
@@ -15,12 +14,13 @@ It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retriev
 
 ---
 
-## Live Demo & One-Click Deploy
+## Self-Hosted & One-Click Cloud Deploy
 
-- **Live Web App:** [shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app](https://shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app/)
-- **Deploy Your Own:** [![Deploy to Streamlit Cloud](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/deploy?repository=ShashankS1011/advanced-hybrid-rag&branch=main&mainModule=app.py)
+Run the engine locally via Streamlit, FastAPI, or Docker Compose, or deploy your own private copy on Streamlit Community Cloud using your own `GROQ_API_KEY`:
 
-The demo preloads `data/financial_report.pdf` (`Acme Corporation Q4 2025`) or lets you upload custom PDFs, Markdown/text notes, and CSV/TSV datasets directly in the sidebar. For cloud deployments, configure `GROQ_API_KEY` in **Streamlit Cloud > App Settings > Secrets**.
+[![Deploy to Streamlit Cloud](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/deploy?repository=ShashankS1011/advanced-hybrid-rag&branch=main&mainModule=app.py)
+
+It preloads `data/financial_report.pdf` (`Acme Corporation Q4 2025`) or lets you upload custom PDFs, Markdown/text notes, and CSV/TSV datasets directly in the sidebar. For Streamlit Cloud deployments, set `GROQ_API_KEY` in **App Settings > Secrets**.
 
 ---
 

@@ -17,7 +17,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app/"
+Homepage = "https://github.com/ShashankS1011/advanced-hybrid-rag"
 Repository = "https://github.com/ShashankS1011/advanced-hybrid-rag"
 Issues = "https://github.com/ShashankS1011/advanced-hybrid-rag/issues"
 
