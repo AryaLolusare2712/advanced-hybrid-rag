@@ -188,3 +188,28 @@ def test_api_rate_limit_enforced(monkeypatch):
     assert r1.status_code == 400
     assert r2.status_code == 400
     assert r3.status_code == 429
+
+
+def test_stream_hides_internal_exception_details():
+    from unittest.mock import MagicMock
+
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_stream_err"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 1}
+    mock_pipe.retrieve_chunks = MagicMock(return_value=[])
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Traceback secret internal path C:\\secrets\\db.sqlite")
+
+    mock_pipe.stream_answer = _boom
+    _PIPELINE_REGISTRY["doc_stream_err"] = mock_pipe
+
+    response = client.post(
+        "/stream",
+        json={"question": "What happened?", "doc_id": "doc_stream_err", "chat_history": []},
+    )
+    assert response.status_code == 200
+    assert "C:\\secrets\\db.sqlite" not in response.text
+    assert "Streaming generation failed due to an internal error." in response.text

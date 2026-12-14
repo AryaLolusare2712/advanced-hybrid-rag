@@ -15,9 +15,20 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.config import settings
 from src.pipeline import RAGPipeline
-from src.security import check_prompt_security, sanitize_error_message
+from src.security import check_prompt_security
 
 logger = logging.getLogger(__name__)
+
+
+def _public_api_error_message(exc: Exception, fallback: str) -> str:
+    """Returns a static client-safe error message without exposing internal exception details or stack traces."""
+    msg_lower = str(exc).lower()
+    if "invalid_api_key" in msg_lower or "invalid api key" in msg_lower or ("401" in msg_lower and "auth" in msg_lower):
+        return "Upstream LLM authentication failed. Verify server GROQ_API_KEY configuration."
+    if "rate_limit_exceeded" in msg_lower or "429" in msg_lower:
+        return "Upstream LLM rate limit exceeded. Please try again shortly."
+    return fallback
+
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -327,7 +338,10 @@ async def upload_document(file: UploadFile = File(...)):
         )
     except Exception as exc:
         logger.exception("Failed to process uploaded document")
-        raise HTTPException(status_code=500, detail=f"Failed to process document: {sanitize_error_message(exc)}")
+        raise HTTPException(
+            status_code=500,
+            detail=_public_api_error_message(exc, "Failed to process uploaded document."),
+        )
 
 
 @app.post(
@@ -344,7 +358,10 @@ def query_document(req: QueryRequest):
         res = pipeline.generate_answer(req.question, history_dicts)
     except Exception as exc:
         logger.exception("Query execution failed")
-        raise HTTPException(status_code=502, detail=f"Query failed: {sanitize_error_message(exc)}")
+        raise HTTPException(
+            status_code=502,
+            detail=_public_api_error_message(exc, "Query processing failed."),
+        )
 
     elapsed_ms = (time.perf_counter() - start) * 1000
     is_cached = bool(res.get("cached", False))
@@ -390,6 +407,7 @@ def stream_document_query(req: QueryRequest):
             yield "data: [DONE]\n\n"
         except Exception as exc:
             logger.exception("Streaming generation failed")
-            yield f"data: {json.dumps({'error': sanitize_error_message(exc)})}\n\n"
+            err_msg = _public_api_error_message(exc, "Streaming generation failed due to an internal error.")
+            yield f"data: {json.dumps({'error': err_msg})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
