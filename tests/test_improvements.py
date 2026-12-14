@@ -123,3 +123,18 @@ def test_pipeline_scoped_cache_helper():
     assert hit is not None
     assert hit["cached"] is True
     assert hit["answer"] == "Cached $12.5M [Page 1]."
+
+
+def test_score_retrieved_docs_metrics():
+    from langchain_core.documents import Document
+
+    from src.evaluate import _score_retrieved_docs
+
+    docs = [
+        Document(page_content="Unrelated intro chunk", metadata={"page_number": 1}),
+        Document(page_content="Carbon emissions dropped to 420 vs 610.5", metadata={"page_number": 5}),
+    ]
+    ev_hit, pg_hit, rr = _score_retrieved_docs(docs, ["610.5", "420"], expected_page=5)
+    assert ev_hit is True
+    assert pg_hit is True
+    assert rr == 0.5

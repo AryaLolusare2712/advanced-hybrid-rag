@@ -6,6 +6,7 @@
 [![Docker Build](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml/badge.svg)](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://shashanks1011-advanced-hybrid-rag-app-sofcpx.streamlit.app/)
 
 An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.csv`, `.tsv`).
@@ -131,7 +132,24 @@ Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`.
 
 ---
 
-## Evaluation & Testing
+## Evaluation & Retrieval Benchmarks
+
+### Retrieval Strategy Comparison
+
+Measured with `src/evaluate.py --compare` over `data/Research_paper_2 (1).pdf` (7 pages, 42 chunks, 6 numeric/conceptual/citation queries, `top_k=4`, warm CPU execution):
+
+| Retrieval Strategy | Evidence Recall@4 | Page Hit@4 | MRR@4 | Avg Latency |
+| --- | ---: | ---: | ---: | ---: |
+| Dense-Only (Chroma) | 83.33% | 83.33% | 0.6111 | 25.49 ms |
+| Hybrid (BM25 + Chroma, Static 0.5/0.5) | 100.00% | 100.00% | 0.7222 | 22.29 ms |
+| **Adaptive Hybrid + FlashRank Rerank** | **100.00%** | **100.00%** | **1.0000** | 107.82 ms |
+
+Reproduce locally without external LLM API keys:
+```bash
+python -m src.evaluate --compare --pdf "data/Research_paper_2 (1).pdf" --top-k 4 --output evaluation_report.json
+```
+
+### Automated Tests, Lint & End-to-End Pipeline Check
 
 Run the automated test suite:
 ```bash
@@ -144,7 +162,7 @@ ruff check .
 ruff format --check .
 ```
 
-Run the RAG evaluation benchmark (`--output` writes JSON metrics):
+Run the end-to-end RAG evaluation benchmark (`--output` writes JSON metrics):
 ```bash
 python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_report.json
 ```
@@ -182,6 +200,7 @@ python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_repor
 
 ## Contributing, Security & License
 
+- **Good First Issues:** Start quickly with newcomer-friendly tasks under [`good first issue`](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22).
 - **Contributing:** Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
 - **Security:** Report vulnerabilities privately following [SECURITY.md](SECURITY.md).
 - **License:** Released under the [MIT License](LICENSE).
