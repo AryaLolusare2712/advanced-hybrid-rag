@@ -30,8 +30,9 @@ def _public_api_error_message(exc: Exception, fallback: str) -> str:
     return fallback
 
 
-SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv"}
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv", ".docx", ".xlsx"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming read chunk size
 
 app = FastAPI(
     title="Advanced Production Hybrid RAG Engine API",
@@ -52,6 +53,100 @@ app.add_middleware(
 # In-memory pipeline registry: doc_id -> RAGPipeline
 _PIPELINE_REGISTRY: dict[str, RAGPipeline] = {}
 DATA_DIR = os.path.normpath(os.path.abspath("data"))
+_REGISTRY_FILE = os.path.join(DATA_DIR, ".registry.json")
+
+
+def _persist_registry_entry(doc_id: str, paths: list[str]) -> None:
+    """Persists indexed workspace paths so doc_id lookups survive API restarts."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        payload: dict[str, list[str]] = {}
+        if os.path.isfile(_REGISTRY_FILE):
+            with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        payload[doc_id] = paths
+        with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+    except Exception as exc:
+        logger.debug("Skipping registry persistence write: %s", exc)
+
+
+def _remove_persisted_registry_entry(doc_id: str) -> None:
+    try:
+        if not os.path.isfile(_REGISTRY_FILE):
+            return
+        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if doc_id in payload:
+            payload.pop(doc_id, None)
+            with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+    except Exception as exc:
+        logger.debug("Skipping registry persistence delete: %s", exc)
+
+
+def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
+    try:
+        if not os.path.isfile(_REGISTRY_FILE):
+            return None
+        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        saved_paths = payload.get(doc_id)
+        if not saved_paths or not all(os.path.isfile(p) for p in saved_paths):
+            return None
+        restored = RAGPipeline(saved_paths[0] if len(saved_paths) == 1 else saved_paths)
+        _PIPELINE_REGISTRY[restored.doc_id] = restored
+        return restored
+    except Exception as exc:
+        logger.debug("Failed to rehydrate persisted pipeline %s: %s", doc_id, exc)
+        return None
+
+
+def _persist_registry_entry(doc_id: str, paths: list[str]) -> None:
+    """Persists indexed workspace paths so doc_id lookups survive API restarts."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        payload: dict[str, list[str]] = {}
+        if os.path.isfile(_REGISTRY_FILE):
+            with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        payload[doc_id] = paths
+        with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+    except Exception as exc:
+        logger.debug("Skipping registry persistence write: %s", exc)
+
+
+def _remove_persisted_registry_entry(doc_id: str) -> None:
+    try:
+        if not os.path.isfile(_REGISTRY_FILE):
+            return
+        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if doc_id in payload:
+            payload.pop(doc_id, None)
+            with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+    except Exception as exc:
+        logger.debug("Skipping registry persistence delete: %s", exc)
+
+
+def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
+    try:
+        if not os.path.isfile(_REGISTRY_FILE):
+            return None
+        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        saved_paths = payload.get(doc_id)
+        if not saved_paths or not all(os.path.isfile(p) for p in saved_paths):
+            return None
+        restored = RAGPipeline(saved_paths[0] if len(saved_paths) == 1 else saved_paths)
+        _PIPELINE_REGISTRY[restored.doc_id] = restored
+        return restored
+    except Exception as exc:
+        logger.debug("Failed to rehydrate persisted pipeline %s: %s", doc_id, exc)
+        return None
+
 
 # Thread-safe rate limit and telemetry state
 _RATE_LOCK = threading.Lock()
@@ -131,7 +226,7 @@ def get_safe_data_path(user_input_path: str) -> str:
     if not clean_name or ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Invalid document path. Supported formats in data/: .pdf, .txt, .md, .csv, .tsv.",
+            detail="Invalid document path. Supported formats in data/: .pdf, .txt, .md, .csv, .tsv, .docx, .xlsx.",
         )
 
     if os.path.isdir(DATA_DIR):
@@ -210,10 +305,16 @@ def _get_or_create_pipeline(
     if doc_id and doc_id in _PIPELINE_REGISTRY:
         return _PIPELINE_REGISTRY[doc_id]
 
+    if doc_id and not doc_path and not doc_paths:
+        restored = _restore_persisted_pipeline(doc_id)
+        if restored is not None:
+            return restored
+
     if doc_paths:
         safe_targets = [get_safe_data_path(p) for p in doc_paths]
         pipeline = RAGPipeline(safe_targets)
         _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        _persist_registry_entry(pipeline.doc_id, safe_targets)
         return pipeline
 
     if not doc_path:
@@ -225,6 +326,7 @@ def _get_or_create_pipeline(
     safe_target_path = get_safe_data_path(doc_path)
     pipeline = RAGPipeline(safe_target_path)
     _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+    _persist_registry_entry(pipeline.doc_id, [safe_target_path])
     return pipeline
 
 
@@ -288,6 +390,7 @@ def delete_document(doc_id: str):
             status_code=404,
             detail=f"Document '{doc_id}' not found in pipeline registry.",
         )
+    _remove_persisted_registry_entry(doc_id)
     return DocumentEvictionResponse(
         doc_id=doc_id,
         evicted=True,
@@ -307,14 +410,22 @@ async def upload_document(file: UploadFile = File(...)):
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file format. Allowed formats: .pdf, .txt, .md, .csv, .tsv.",
+            detail="Unsupported file format. Allowed formats: .pdf, .txt, .md, .csv, .tsv, .docx, .xlsx.",
         )
 
-    contents = await file.read()
-    if not contents:
+    chunks_buffer: list[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds maximum 50 MB upload limit.")
+        chunks_buffer.append(chunk)
+
+    if total_bytes == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(contents) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds maximum 50 MB upload limit.")
 
     os.makedirs(DATA_DIR, exist_ok=True)
     destination_path = os.path.normpath(os.path.join(DATA_DIR, clean_name))
@@ -322,11 +433,13 @@ async def upload_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Security error: Invalid target destination.")
 
     with open(destination_path, "wb") as f:
-        f.write(contents)
+        for chunk in chunks_buffer:
+            f.write(chunk)
 
     try:
         pipeline = RAGPipeline(destination_path)
         _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        _persist_registry_entry(pipeline.doc_id, [destination_path])
         with _METRICS_LOCK:
             _API_METRICS["total_uploads"] += 1
         return DocumentInfo(
@@ -404,6 +517,15 @@ def stream_document_query(req: QueryRequest):
         try:
             for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
                 yield f"data: {json.dumps({'token': token})}\n\n"
+            sources_payload = [
+                {
+                    "file": doc.metadata.get("source_file", "Document"),
+                    "page": int(doc.metadata.get("page_number", 1) or 1),
+                    "score": getattr(doc, "relevance_score", None),
+                }
+                for doc in retrieved_docs
+            ]
+            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as exc:
             logger.exception("Streaming generation failed")

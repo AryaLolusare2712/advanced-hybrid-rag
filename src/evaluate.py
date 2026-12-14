@@ -119,11 +119,11 @@ def evaluate_rag_pipeline(
     }
 
     # Optional Ragas evaluation if available
-    if use_ragas:
+    if use_ragas and samples:
         try:
             from datasets import Dataset
             from ragas import evaluate
-            from ragas.metrics import answer_relevancy, faithfulness
+            from ragas.metrics import answer_relevancy, context_precision, faithfulness
 
             ragas_data = {
                 "question": [s.question for s in samples],
@@ -132,8 +132,13 @@ def evaluate_rag_pipeline(
                 "ground_truth": [s.ground_truth for s in samples],
             }
             dataset = Dataset.from_dict(ragas_data)
-            ragas_results = evaluate(dataset, metrics=[faithfulness, answer_relevancy])
+            ragas_results = evaluate(dataset, metrics=[faithfulness, answer_relevancy, context_precision])
             metrics.update({k: float(v) for k, v in ragas_results.items()})
+        except ImportError:
+            logger.warning(
+                "Ragas dependencies not installed. Install optional evaluation extras via: pip install -r requirements-eval.txt"
+            )
+            metrics["ragas_status"] = "skipped_missing_dependencies"
         except Exception as exc:
             logger.warning("Ragas evaluation skipped: %s", exc)
 

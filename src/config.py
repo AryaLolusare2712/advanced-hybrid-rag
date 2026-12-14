@@ -39,6 +39,11 @@ class Settings:
     ENABLE_QUERY_CACHE: bool = True
     CACHE_TTL_SECONDS: float = 3600.0
     ENABLE_ADAPTIVE_RETRIEVAL: bool = True
+    ENABLE_OCR_FALLBACK: bool = False
+    ENABLE_PARENT_CONTEXT: bool = True
+    LLM_PROVIDER: str = "groq"
+    LLM_BASE_URL: str = ""
+    LLM_API_KEY: str = ""
     API_AUTH_TOKEN: str = ""
     CORS_ALLOW_ORIGINS: str = "*"
     API_RATE_LIMIT_RPM: int = 60
@@ -47,6 +52,11 @@ class Settings:
         self.ENABLE_QUERY_CACHE = os.getenv("ENABLE_QUERY_CACHE", "true").lower() in ("true", "1", "yes")
         self.CACHE_TTL_SECONDS = float(os.getenv("CACHE_TTL_SECONDS", self.CACHE_TTL_SECONDS))
         self.ENABLE_ADAPTIVE_RETRIEVAL = os.getenv("ENABLE_ADAPTIVE_RETRIEVAL", "true").lower() in ("true", "1", "yes")
+        self.ENABLE_OCR_FALLBACK = os.getenv("ENABLE_OCR_FALLBACK", "false").lower() in ("true", "1", "yes")
+        self.ENABLE_PARENT_CONTEXT = os.getenv("ENABLE_PARENT_CONTEXT", "true").lower() in ("true", "1", "yes")
+        self.LLM_PROVIDER = os.getenv("LLM_PROVIDER", self.LLM_PROVIDER).strip().lower() or "groq"
+        self.LLM_BASE_URL = os.getenv("LLM_BASE_URL", self.LLM_BASE_URL).strip().rstrip("/")
+        self.LLM_API_KEY = os.getenv("LLM_API_KEY", self.LLM_API_KEY).strip()
         self.API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", self.API_AUTH_TOKEN).strip()
         self.CORS_ALLOW_ORIGINS = os.getenv("CORS_ALLOW_ORIGINS", self.CORS_ALLOW_ORIGINS).strip() or "*"
         self.API_RATE_LIMIT_RPM = int(os.getenv("API_RATE_LIMIT_RPM", self.API_RATE_LIMIT_RPM))
@@ -126,10 +136,18 @@ class Settings:
             raise ValueError("API_RATE_LIMIT_RPM cannot be negative.")
 
     def validate_runtime_configuration(self) -> None:
-        if not self.GROQ_API_KEY:
+        if self.LLM_PROVIDER == "groq":
+            if not self.GROQ_API_KEY:
+                raise ValueError(
+                    "GROQ_API_KEY is not set in environment or .env file. "
+                    "For Streamlit Cloud, add GROQ_API_KEY to App Settings > Secrets."
+                )
+        elif self.LLM_PROVIDER in ("ollama", "openai_compatible"):
+            if self.LLM_PROVIDER == "openai_compatible" and not self.LLM_BASE_URL:
+                raise ValueError("LLM_BASE_URL must be set when LLM_PROVIDER=openai_compatible.")
+        else:
             raise ValueError(
-                "GROQ_API_KEY is not set in environment or .env file. "
-                "For Streamlit Cloud, add GROQ_API_KEY to App Settings > Secrets."
+                f"Unsupported LLM_PROVIDER: {self.LLM_PROVIDER}. Use 'groq', 'ollama', or 'openai_compatible'."
             )
         if not self.GROQ_MODEL:
             raise ValueError("GROQ_MODEL is not set.")

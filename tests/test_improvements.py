@@ -224,3 +224,115 @@ def test_hybrid_flashrank_retriever_blends_rrf_prior_and_ce_score():
     assert len(out) == 2
     assert out[0].page_content == d0.page_content  # RRF prior boosts Rank #1 exact candidate above d1
     assert out[0].metadata["relevance_score"] > out[1].metadata["relevance_score"]
+
+
+def test_load_docx_and_xlsx_documents(tmp_path):
+    import zipfile
+
+    docx_path = tmp_path / "memo.docx"
+    docx_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p><w:r><w:t>Quarterly memo overview.</w:t></w:r></w:p>"
+        "<w:tbl>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>"
+        "<w:tr><w:tc><w:p><w:r><w:t>ARR</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>$45M</w:t></w:r></w:p></w:tc></w:tr>"
+        "</w:tbl>"
+        "</w:body></w:document>"
+    )
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr("word/document.xml", docx_xml)
+
+    xlsx_path = tmp_path / "metrics.xlsx"
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheets><sheet name="Revenue" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets>'
+        "</workbook>"
+    )
+    sst_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<si><t>Quarter</t></si><si><t>Amount</t></si><si><t>Q4 2025</t></si>"
+        "</sst>"
+    )
+    sheet1_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+        '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>12.5</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    with zipfile.ZipFile(xlsx_path, "w") as zf:
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/sharedStrings.xml", sst_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet1_xml)
+
+    ingestor = DocumentIngestor()
+    docx_docs = ingestor.load_document(str(docx_path))
+    assert len(docx_docs) == 1
+    assert "Quarterly memo overview." in docx_docs[0].page_content
+    assert "| Metric | Value |" in docx_docs[0].page_content
+    assert docx_docs[0].metadata["format"] == "docx"
+
+    xlsx_docs = ingestor.load_document(str(xlsx_path))
+    assert len(xlsx_docs) == 1
+    assert "Worksheet: Revenue" in xlsx_docs[0].page_content
+    assert "| Quarter | Amount |" in xlsx_docs[0].page_content
+    assert "12.5" in xlsx_docs[0].page_content
+    assert xlsx_docs[0].metadata["format"] == "xlsx"
+
+
+def test_atomic_table_preserving_chunking_and_neighbors():
+    from langchain_core.documents import Document
+
+    table_rows = "\n".join(f"| Item {i} | ${i * 10}M |" for i in range(1, 15))
+    text = (
+        "Introductory paragraph explaining the methodology in detail.\n\n"
+        f"| Metric | Value |\n| --- | --- |\n{table_rows}\n\n"
+        "Closing observations regarding fiscal year 2026 planning."
+    )
+    ingestor = DocumentIngestor(chunk_size=120, chunk_overlap=20)
+    chunks = ingestor.chunk_documents([Document(page_content=text, metadata={"source": "report.md", "page": 0})])
+
+    assert len(chunks) >= 3
+    table_chunks = [c for c in chunks if "| Item " in c.page_content]
+    assert table_chunks
+    # Every split table chunk should preserve the Markdown table header
+    for tc in table_chunks:
+        assert "| Metric | Value |" in tc.page_content
+    # Adjacent neighbor snippets should be attached cleanly
+    assert "next_chunk_snippet" in chunks[0].metadata
+    assert "prev_chunk_snippet" in chunks[-1].metadata
+
+
+def test_openai_compatible_provider_builds_cleanly(monkeypatch):
+    from src.config import settings
+    from src.pipeline import OpenAICompatibleChatModel
+
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "http://localhost:11434/v1")
+    settings.validate_runtime_configuration()
+
+    pipe = object.__new__(RAGPipeline)
+    llm = pipe._build_llm()
+    assert isinstance(llm, OpenAICompatibleChatModel)
+    assert llm.base_url == "http://localhost:11434/v1"
+
+
+def test_ocr_fallback_skips_gracefully_without_pytesseract(monkeypatch):
+    import builtins
+
+    from src.ingest import _ocr_pdf_page
+
+    real_import = builtins.__import__
+
+    def _no_tess(name, *args, **kwargs):
+        if name == "pytesseract":
+            raise ImportError("No pytesseract")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_tess)
+    assert _ocr_pdf_page(MagicMock()) == ""

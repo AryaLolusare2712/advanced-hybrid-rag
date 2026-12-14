@@ -467,14 +467,14 @@ with st.sidebar:
 
     st.subheader("Document Source")
     uploaded_files = st.file_uploader(
-        "Upload documents (.pdf, .txt, .md, .csv, .tsv)",
-        type=["pdf", "txt", "md", "csv", "tsv"],
+        "Upload documents (.pdf, .txt, .md, .csv, .tsv, .docx, .xlsx)",
+        type=["pdf", "txt", "md", "csv", "tsv", "docx", "xlsx"],
         accept_multiple_files=True,
         help="Upload one or multiple files. Collections are isolated per workspace via SHA-256 content hashes.",
     )
 
     data_dir = BASE_DIR / "data"
-    supported_exts = {".pdf", ".txt", ".md", ".csv", ".tsv"}
+    supported_exts = {".pdf", ".txt", ".md", ".csv", ".tsv", ".docx", ".xlsx"}
     available_library_files = (
         sorted(f.name for f in data_dir.iterdir() if f.is_file() and f.suffix.lower() in supported_exts)
         if data_dir.is_dir()

@@ -34,3 +34,8 @@ jobs:
             PYSEC-2026-3813
             PYSEC-2026-3814
             PYSEC-2026-3815
+            # Unpatched upstream advisories in transitive orjson 3.13.0 (via chromadb; tracked in issue #42)
+            PYSEC-2026-4403
+            PYSEC-2026-4404
+            PYSEC-2026-4405
+            PYSEC-2026-4406

@@ -1,9 +1,10 @@
 import hashlib
+import json
 import logging
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from time import monotonic, perf_counter
 from typing import Any
 
@@ -11,7 +12,12 @@ os.environ["OMP_NUM_THREADS"] = "2"
 os.environ["MKL_NUM_THREADS"] = "2"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+import httpx
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
 
@@ -129,6 +135,81 @@ def decompose_query(query: str) -> list[str]:
     return [clean]
 
 
+class OpenAICompatibleChatModel(BaseChatModel):
+    """Lightweight ChatModel for local Ollama or OpenAI-compatible /v1/chat/completions endpoints."""
+
+    model_name: str
+    base_url: str
+    api_key: str = ""
+    temperature: float = 0.1
+    max_tokens: int = 1024
+    timeout_seconds: float = 60.0
+
+    @property
+    def _llm_type(self) -> str:
+        return "openai-compatible"
+
+    def _to_payload(self, messages: list[BaseMessage], stream: bool = False) -> dict[str, Any]:
+        role_map = {"human": "user", "ai": "assistant", "system": "system"}
+        formatted = [{"role": role_map.get(m.type, "user"), "content": str(m.content)} for m in messages]
+        return {
+            "model": self.model_name,
+            "messages": formatted,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": stream,
+        }
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        url = f"{self.base_url.rstrip('/')}/chat/completions"
+        payload = self._to_payload(messages, stream=False)
+        if stop:
+            payload["stop"] = stop
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            resp = client.post(url, json=payload, headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        url = f"{self.base_url.rstrip('/')}/chat/completions"
+        payload = self._to_payload(messages, stream=True)
+        if stop:
+            payload["stop"] = stop
+        with httpx.Client(timeout=self.timeout_seconds) as client:
+            with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data: "):
+                        continue
+                    raw = line[6:].strip()
+                    if raw == "[DONE]":
+                        break
+                    chunk_json = json.loads(raw)
+                    delta = chunk_json["choices"][0].get("delta", {}).get("content", "")
+                    if delta:
+                        yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+
+
 class RAGPipeline:
     """End-to-End Hybrid RAG Pipeline with Conversational Context, Reranking & Streaming."""
 
@@ -177,17 +258,32 @@ class RAGPipeline:
             "doc_id": self.doc_id,
         }
 
-    def _build_llm(self, max_tokens: int | None = None) -> ChatGroq:
+    def _build_llm(self, max_tokens: int | None = None) -> BaseChatModel:
+        provider = (settings.LLM_PROVIDER or "groq").lower()
+        target_tokens = max_tokens or settings.MAX_OUTPUT_TOKENS
+        if provider in ("ollama", "openai_compatible"):
+            base_url = settings.LLM_BASE_URL or ("http://localhost:11434/v1" if provider == "ollama" else "")
+            api_key = settings.LLM_API_KEY or ("ollama" if provider == "ollama" else "")
+            return OpenAICompatibleChatModel(
+                model_name=settings.GROQ_MODEL,
+                base_url=base_url,
+                api_key=api_key,
+                temperature=settings.TEMPERATURE,
+                max_tokens=target_tokens,
+            )
+
         return ChatGroq(
             groq_api_key=settings.GROQ_API_KEY,
             model_name=settings.GROQ_MODEL,
             temperature=settings.TEMPERATURE,
-            max_tokens=max_tokens or settings.MAX_OUTPUT_TOKENS,
+            max_tokens=target_tokens,
             streaming=True,
         )
 
     def _get_active_llm(self) -> Any:
-        if isinstance(self.llm, ChatGroq) and getattr(self.llm, "temperature", None) != settings.TEMPERATURE:
+        if isinstance(self.llm, (ChatGroq, OpenAICompatibleChatModel)) and (
+            getattr(self.llm, "temperature", None) != settings.TEMPERATURE
+        ):
             self.llm = self._build_llm()
         return self.llm
 
@@ -223,10 +319,20 @@ class RAGPipeline:
 
     def _format_docs(self, docs: list[Any]) -> str:
         formatted = []
+        include_neighbors = bool(getattr(settings, "ENABLE_PARENT_CONTEXT", True))
         for document in docs:
-            page = document.metadata.get("page_number", "Unknown")
-            source_file = document.metadata.get("source_file", "Document")
-            formatted.append(f"[Page {page} - {source_file}]\n{document.page_content}")
+            meta = getattr(document, "metadata", {}) or {}
+            page = meta.get("page_number", "Unknown")
+            source_file = meta.get("source_file", "Document")
+            block = f"[Page {page} - {source_file}]\n{document.page_content}"
+            if include_neighbors:
+                prev_ctx = meta.get("prev_chunk_snippet", "")
+                next_ctx = meta.get("next_chunk_snippet", "")
+                if prev_ctx:
+                    block += f"\n[Preceding Context]: {prev_ctx}"
+                if next_ctx:
+                    block += f"\n[Following Context]: {next_ctx}"
+            formatted.append(block)
         return "\n\n".join(formatted)
 
     def condense_query(self, user_query: str, chat_history: list[dict] | None = None) -> str:

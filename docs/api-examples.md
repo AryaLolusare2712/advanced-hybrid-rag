@@ -1,0 +1,153 @@
+# FastAPI Client Integration Examples
+
+This guide provides copy-pasteable Python and JavaScript snippets for calling the `Advanced Production Hybrid RAG Engine` REST and Server-Sent Events (SSE) endpoints served by `src/api.py`.
+
+Start the local server:
+```bash
+uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
+```
+
+If `API_AUTH_TOKEN` is configured in `.env`, pass either `Authorization: Bearer <token>` or `X-API-Key: <token>` on `/upload`, `/query`, `/stream`, `/documents`, and `/metrics`.
+
+---
+
+## Python Client (`httpx`)
+
+### 1. Upload, Query, Telemetry, and Cleanup
+
+```python
+import httpx
+
+BASE_URL = "http://localhost:8000"
+HEADERS = {}  # Optional: {"Authorization": "Bearer your-token"}
+
+with httpx.Client(base_url=BASE_URL, headers=HEADERS, timeout=60.0) as client:
+    # 1. Health check
+    health = client.get("/health").json()
+    print("Supported formats:", health["supported_formats"])
+
+    # 2. Upload any supported file (.pdf, .txt, .md, .csv, .tsv, .docx, .xlsx)
+    with open("data/financial_report.pdf", "rb") as f:
+        doc = client.post("/upload", files={"file": ("financial_report.pdf", f, "application/pdf")}).json()
+    doc_id = doc["doc_id"]
+    print(f"Indexed doc_id={doc_id} ({doc['chunks']} chunks)")
+
+    # 3. Query synchronously
+    res = client.post(
+        "/query",
+        json={
+            "question": "What was the total revenue recorded by Acme Corporation in Q4 2025?",
+            "doc_id": doc_id,
+            "chat_history": [],
+        },
+    ).json()
+    print("Answer:", res["answer"])
+    print("Sources:", [(s["file"], s["page"], s["score"]) for s in res["sources"]])
+
+    # 4. Inspect runtime metrics
+    print("Metrics:", client.get("/metrics").json())
+
+    # 5. Evict document pipeline from memory
+    print("Evicted:", client.delete(f"/documents/{doc_id}").json())
+```
+
+### 2. Multi-Document Workspace Query
+
+```python
+import httpx
+
+with httpx.Client(base_url="http://localhost:8000", timeout=60.0) as client:
+    res = client.post(
+        "/query",
+        json={
+            "question": "Compare the key findings across all active reports.",
+            "document_paths": ["financial_report.pdf", "Research_paper_2 (1).pdf"],
+            "chat_history": [],
+        },
+    ).json()
+    print(res["answer"])
+```
+
+### 3. Streaming Responses via SSE (`/stream`)
+
+The `/stream` endpoint emits token deltas (`{"token": "..."}`), followed by a final citation frame (`{"sources": [...], "doc_id": "...", "retrieval_meta": {...}}`) and `[DONE]`.
+
+```python
+import json
+import httpx
+
+payload = {
+    "question": "Summarize the operational risks for FY2026.",
+    "document_path": "financial_report.pdf",
+    "chat_history": [],
+}
+
+with httpx.Client(base_url="http://localhost:8000", timeout=60.0) as client:
+    with client.stream("POST", "/stream", json=payload) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data: "):
+                continue
+            raw = line[6:].strip()
+            if raw == "[DONE]":
+                break
+            event = json.loads(raw)
+            if "token" in event:
+                print(event["token"], end="", flush=True)
+            elif "sources" in event:
+                print("\n\nSources:", event["sources"])
+            elif "error" in event:
+                print("\nError:", event["error"])
+```
+
+---
+
+## JavaScript / TypeScript (`fetch` SSE Reader)
+
+```javascript
+async function streamRagQuery(question, documentPath, apiToken = "") {
+  const headers = { "Content-Type": "application/json" };
+  if (apiToken) {
+    headers["Authorization"] = `Bearer ${apiToken}`;
+  }
+
+  const response = await fetch("http://localhost:8000/stream", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      question,
+      document_path: documentPath,
+      chat_history: [],
+    }),
+  });
+
+  if (!response.ok || !response.body) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+
+    for (const line of lines) {
+      if (!line.startsWith("data: ")) continue;
+      const payload = line.slice(6).trim();
+      if (payload === "[DONE]") return;
+      const event = JSON.parse(payload);
+      if (event.token) {
+        process.stdout.write(event.token);
+      } else if (event.sources) {
+        console.log("\nCitations:", event.sources);
+      }
+    }
+  }
+}
+```

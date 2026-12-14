@@ -9,10 +9,11 @@ langchain-groq>=1.1.3
 langchain-classic>=1.0.8
 langchain-text-splitters>=1.1.3
 
-# Ingestion & PDF Parsing
+# Ingestion & Multi-Format Parsing
 pymupdf>=1.24.0
 pypdf>=6.21.4
 reportlab>=5.1.0
+defusedxml>=0.7.1
 
 # Hybrid Search & Reranking
 rank_bm25>=0.2.2

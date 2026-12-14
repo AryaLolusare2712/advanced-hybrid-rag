@@ -213,3 +213,40 @@ def test_stream_hides_internal_exception_details():
     assert response.status_code == 200
     assert "C:\\secrets\\db.sqlite" not in response.text
     assert "Streaming generation failed due to an internal error." in response.text
+
+
+def test_stream_emits_final_sources_frame():
+    from unittest.mock import MagicMock
+
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_stream_src"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 1}
+    sample_doc = Document(
+        page_content="Cash: $22.0M", metadata={"source_file": "financial_report.pdf", "page_number": 1}
+    )
+    mock_pipe.retrieve_chunks = MagicMock(return_value=[sample_doc])
+    mock_pipe.stream_answer = MagicMock(return_value=iter(["Cash was ", "$22.0M [Page 1]."]))
+    mock_pipe.last_retrieval_meta = {"dense_weight": 0.3, "sparse_weight": 0.7}
+    _PIPELINE_REGISTRY["doc_stream_src"] = mock_pipe
+
+    response = client.post(
+        "/stream",
+        json={"question": "Cash reserves?", "doc_id": "doc_stream_src", "chat_history": []},
+    )
+    assert response.status_code == 200
+    assert '"token": "Cash was "' in response.text
+    assert '"sources":' in response.text
+    assert '"doc_id": "doc_stream_src"' in response.text
+    assert "data: [DONE]" in response.text
+
+
+def test_upload_rejects_oversized_stream(monkeypatch):
+    import src.api as api_mod
+
+    monkeypatch.setattr(api_mod, "MAX_UPLOAD_BYTES", 10)
+    monkeypatch.setattr(api_mod, "UPLOAD_CHUNK_BYTES", 4)
+    response = client.post("/upload", files={"file": ("big.txt", b"0123456789ABCDEF", "text/plain")})
+    assert response.status_code == 413
+    assert "limit" in response.json()["detail"].lower()
