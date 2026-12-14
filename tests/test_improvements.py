@@ -138,3 +138,12 @@ def test_score_retrieved_docs_metrics():
     assert ev_hit is True
     assert pg_hit is True
     assert rr == 0.5
+
+
+def test_public_benchmark_corpora_definitions():
+    from src.evaluate import PUBLIC_BENCHMARK_CORPORA
+
+    assert "arxiv_2005_11401" in PUBLIC_BENCHMARK_CORPORA
+    assert "rfc9110" in PUBLIC_BENCHMARK_CORPORA
+    total_q = sum(len(spec["queries"]) for spec in PUBLIC_BENCHMARK_CORPORA.values())
+    assert total_q == 20

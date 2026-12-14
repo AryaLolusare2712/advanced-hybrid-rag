@@ -134,19 +134,33 @@ Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`.
 
 ## Evaluation & Retrieval Benchmarks
 
-### Retrieval Strategy Comparison
+### Public Multi-Corpus Benchmark (`arXiv:2005.11401` + `IETF RFC 9110`)
 
-Measured with `src/evaluate.py --compare` over `data/Research_paper_2 (1).pdf` (7 pages, 42 chunks, 6 numeric/conceptual/citation queries, `top_k=4`, warm CPU execution):
+Instead of evaluating only on toy 1-page samples, `src/evaluate.py --suite public` downloads and indexes two standard, publicly verifiable documents (**759 chunks total**, `top_k=4`, warm CPU execution, zero LLM keys required):
 
-| Retrieval Strategy | Evidence Recall@4 | Page Hit@4 | MRR@4 | Avg Latency |
-| --- | ---: | ---: | ---: | ---: |
-| Dense-Only (Chroma) | 83.33% | 83.33% | 0.6111 | 25.49 ms |
-| Hybrid (BM25 + Chroma, Static 0.5/0.5) | 100.00% | 100.00% | 0.7222 | 22.29 ms |
-| **Adaptive Hybrid + FlashRank Rerank** | **100.00%** | **100.00%** | **1.0000** | 107.82 ms |
+1. **Lewis et al. (2020), *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*** (`arXiv:2005.11401` — 19 pages, **94 chunks**, 10 queries covering DPR/BERT equations, FAISS indexing, decoding, and Table 1/2/4 metrics)
+2. **IETF RFC 9110, *HTTP Semantics*** (`rfc9110.txt` — **665 chunks**, 10 queries covering status codes `308`/`413`/`422`/`426`, section rules `9.2.1`/`13.2.2`, `Retry-After`, and `Vary`)
 
-Reproduce locally without external LLM API keys:
+| Retrieval Strategy | Evidence Recall@4 | Rank-1 Hit@4 | MRR@4 | Missed Queries | Avg Latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25-Only (Lexical) | 85.00% | 60.00% | 0.6875 | 3 / 20 | 1.32 ms |
+| Dense-Only (`all-MiniLM-L6-v2` + Chroma) | 55.00% | 45.00% | 0.4667 | 9 / 20 | 16.68 ms |
+| Static Hybrid (BM25 + Dense, 0.5 / 0.5) | 60.00% | 40.00% | 0.4833 | 8 / 20 | 21.60 ms |
+| **Adaptive Hybrid + FlashRank Rerank** | **80.00%** | **45.00%** | **0.5542** | **4 / 20** | 117.94 ms |
+
+**Key Takeaways & Honest Error Analysis:**
+- **Dense-Only** (`all-MiniLM-L6-v2`) struggles on exact HTTP section IDs (`15.4.9`, `13.2.2`), status codes (`308`), and paper table figures (`44.5`, `400M`), missing **9/20** queries.
+- **BM25-Only** achieves strong recall (`85.00%`) on exact RFC/technical identifiers, but misses semantic questions where query phrasing differs from text (e.g., `"How does DPR compute document retrieval probabilities using BERT encoders?"`).
+- **Adaptive Hybrid + FlashRank** cuts misses by more than half vs. Dense-Only (`9/20 -> 4/20`, raising Evidence Recall@4 from **55.00% to 80.00%** and MRR@4 from **0.4667 to 0.5542**), while remaining failures show where compact cross-encoders (`ms-marco-TinyBERT-L-2-v2`) occasionally down-rank raw numeric tables or section headers.
+
+Reproduce this benchmark locally (downloads and caches public files into `.cache/benchmarks/`):
 ```bash
-python -m src.evaluate --compare --pdf "data/Research_paper_2 (1).pdf" --top-k 4 --output evaluation_report.json
+python -m src.evaluate --suite public --top-k 4 --output evaluation_report.json
+```
+
+Compare retrieval strategies on any custom PDF:
+```bash
+python -m src.evaluate --compare --pdf path/to/your_document.pdf --top-k 4 --output evaluation_report.json
 ```
 
 ### Automated Tests, Lint & End-to-End Pipeline Check
@@ -162,7 +176,7 @@ ruff check .
 ruff format --check .
 ```
 
-Run the end-to-end RAG evaluation benchmark (`--output` writes JSON metrics):
+Run the end-to-end grounded answer check (requires `GROQ_API_KEY` for live generation; `--output` writes JSON metrics):
 ```bash
 python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_report.json
 ```

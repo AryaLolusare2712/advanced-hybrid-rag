@@ -7,4 +7,5 @@ __pycache__/
 chroma_db/
 .DS_Store
 .pytest_cache/
+.cache/
 evaluation_report.json

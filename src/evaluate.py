@@ -2,7 +2,9 @@ import argparse
 import json
 import logging
 import re
+import urllib.request
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -201,6 +203,120 @@ RESEARCH_PAPER_BENCHMARK = [
 ]
 
 
+PUBLIC_BENCHMARK_CORPORA = {
+    "arxiv_2005_11401": {
+        "title": "Lewis et al. (2020) - Retrieval-Augmented Generation (arXiv:2005.11401)",
+        "url": "https://arxiv.org/pdf/2005.11401",
+        "filename": "arxiv_2005_11401.pdf",
+        "queries": [
+            {
+                "question": "How is the Wikipedia knowledge source split and indexed in FAISS for non-parametric memory?",
+                "expected_terms": ["100-word", "21M", "FAISS"],
+            },
+            {
+                "question": "Which pre-trained seq2seq generator and parameter count does RAG use?",
+                "expected_terms": ["BART-large", "400M"],
+            },
+            {
+                "question": "How does DPR compute document retrieval probabilities using BERT encoders?",
+                "expected_terms": ["bi-encoder", "BERT"],
+            },
+            {
+                "question": "Why can't RAG-Sequence decoding be solved by a single conventional beam search?",
+                "expected_terms": ["beam search", "Thorough Decoding"],
+            },
+            {
+                "question": "What exact match test scores did RAG-Sequence achieve on Natural Questions and TriviaQA in Table 1?",
+                "expected_terms": ["RAG-Seq", "44.5", "56.8"],
+            },
+            {
+                "question": "In Table 4 human assessments for Jeopardy question generation, what percentage preferred RAG vs BART for factuality?",
+                "expected_terms": ["42.7%", "7.1%"],
+            },
+            {
+                "question": "How close were RAG results on FEVER fact verification compared to state-of-the-art supervised pipelines?",
+                "expected_terms": ["FEVER", "4.3%"],
+            },
+            {
+                "question": "What does index hot-swapping demonstrate when updating Wikipedia from 2016 to 2018?",
+                "expected_terms": ["hot-swap", "non-parametric"],
+            },
+            {
+                "question": "What decoding approximation avoids evaluating hypotheses across every retrieved document in RAG-Sequence?",
+                "expected_terms": ["Fast Decoding"],
+            },
+            {
+                "question": "How does Table 2 compare RAG-Token and RAG-Sequence on Jeopardy or MS-MARCO?",
+                "expected_terms": ["Table 2", "RAG-Token", "RAG-Seq."],
+            },
+        ],
+    },
+    "rfc9110": {
+        "title": "IETF RFC 9110 - HTTP Semantics",
+        "url": "https://www.rfc-editor.org/rfc/rfc9110.txt",
+        "filename": "rfc9110.txt",
+        "queries": [
+            {
+                "question": "What does HTTP status code 422 Unprocessable Content indicate compared to 415 Unsupported Media Type?",
+                "expected_terms": ["422", "415", "syntax of the request content is correct"],
+            },
+            {
+                "question": "Which header MUST a server include when returning a 426 Upgrade Required status code?",
+                "expected_terms": ["426", "Upgrade header field"],
+            },
+            {
+                "question": "What is the purpose of the 308 Permanent Redirect status code in Section 15.4.9?",
+                "expected_terms": ["308", "new permanent URI", "15.4.9"],
+            },
+            {
+                "question": "How are conditional request header fields prioritized in Section 13.2.2 Precedence of Preconditions?",
+                "expected_terms": ["13.2.2", "Precedence of Preconditions", "lost update"],
+            },
+            {
+                "question": "When servers return 503 Service Unavailable or 3xx redirects, what does the Retry-After header convey?",
+                "expected_terms": ["Retry-After", "503"],
+            },
+            {
+                "question": "What defines Safe Methods in Section 9.2.1 regarding origin server state changes?",
+                "expected_terms": ["Safe Methods", "read-only", "9.2.1"],
+            },
+            {
+                "question": "What parts of a request message does the Vary response header describe?",
+                "expected_terms": ["Vary", "wildcard member", "origin server"],
+            },
+            {
+                "question": "When should a server return status code 413 Content Too Large and MAY it close the connection?",
+                "expected_terms": ["413", "Content Too Large", "willing or able"],
+            },
+            {
+                "question": "Why are HTTP responses to the HEAD method prohibited from including content?",
+                "expected_terms": ["HEAD", "never include", "9.3.2"],
+            },
+            {
+                "question": "How does HTTP represent protocol version numbers using major and minor digits?",
+                "expected_terms": ["major version", "minor version"],
+            },
+        ],
+    },
+}
+
+
+def ensure_public_corpus(cache_dir: str | Path = ".cache/benchmarks") -> dict[str, Path]:
+    """Downloads public evaluation documents into a local cache directory if not already present."""
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    resolved: dict[str, Path] = {}
+    for key, spec in PUBLIC_BENCHMARK_CORPORA.items():
+        dst = root / spec["filename"]
+        if not dst.exists() or dst.stat().st_size == 0:
+            logger.info("Downloading public benchmark document: %s", spec["url"])
+            req = urllib.request.Request(spec["url"], headers={"User-Agent": "advanced-hybrid-rag-benchmark/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                dst.write_bytes(resp.read())
+        resolved[key] = dst
+    return resolved
+
+
 def _score_retrieved_docs(
     docs: list[Any], expected_terms: list[str], expected_page: int | None
 ) -> tuple[bool, bool, float]:
@@ -225,6 +341,102 @@ def _score_retrieved_docs(
             rr = 1.0 / rank
             break
     return evidence_hit, page_hit, rr
+
+
+def run_public_benchmark(top_k: int = 4, cache_dir: str | Path = ".cache/benchmarks") -> dict[str, Any]:
+    """Runs a 20-query multi-corpus comparison across public documents (arXiv:2005.11401 & IETF RFC 9110)."""
+    from langchain_classic.retrievers import EnsembleRetriever
+
+    from src.config import settings
+    from src.ingest import DocumentIngestor
+    from src.retriever import HybridRetrieverBuilder, apply_query_retrieval_settings
+
+    paths = ensure_public_corpus(cache_dir=cache_dir)
+    ingestor = DocumentIngestor()
+
+    strategy_totals: dict[str, dict[str, Any]] = {
+        name: {"ev_hits": 0, "rank1_hits": 0, "mrr_sum": 0.0, "latencies": [], "misses": []}
+        for name in (
+            "BM25-Only (Lexical)",
+            "Dense-Only (Chroma)",
+            "Static Hybrid (BM25 + Chroma)",
+            "Adaptive Hybrid + FlashRank",
+        )
+    }
+
+    corpus_summaries: list[dict[str, Any]] = []
+    total_queries = 0
+
+    for corpus_key, spec in PUBLIC_BENCHMARK_CORPORA.items():
+        file_path = paths[corpus_key]
+        docs = ingestor.load_document(file_path)
+        chunks = ingestor.chunk_documents(docs)
+        builder = HybridRetrieverBuilder(chunks, collection_name=f"bench_{corpus_key}")
+
+        dense_base = builder._build_dense_retriever()
+        dense_only = dense_base.vectorstore.as_retriever(search_kwargs={"k": top_k})
+        bm25_only = builder._build_sparse_retriever()
+        bm25_only.k = top_k
+        bm25_for_ens = builder._build_sparse_retriever()
+        static_hybrid = EnsembleRetriever(
+            retrievers=[dense_base, bm25_for_ens],
+            weights=[settings.DENSE_WEIGHT, settings.SPARSE_WEIGHT],
+        )
+        adaptive_flashrank = builder.get_hybrid_reranked_retriever()
+
+        _ = adaptive_flashrank.invoke("warmup query")
+
+        queries = spec["queries"]
+        total_queries += len(queries)
+        corpus_summaries.append({"corpus": spec["title"], "chunks": len(chunks), "queries": len(queries)})
+
+        runners = [
+            ("BM25-Only (Lexical)", bm25_only, False),
+            ("Dense-Only (Chroma)", dense_only, False),
+            ("Static Hybrid (BM25 + Chroma)", static_hybrid, False),
+            ("Adaptive Hybrid + FlashRank", adaptive_flashrank, True),
+        ]
+
+        for strat_name, retriever, is_adaptive in runners:
+            bucket = strategy_totals[strat_name]
+            for item in queries:
+                q = item["question"]
+                if is_adaptive:
+                    apply_query_retrieval_settings(retriever, q)
+                start = perf_counter()
+                raw_hits = retriever.invoke(q)
+                elapsed_ms = (perf_counter() - start) * 1000
+                hits = raw_hits[:top_k]
+
+                ev_hit, _, rr = _score_retrieved_docs(hits, item["expected_terms"], expected_page=None)
+                bucket["ev_hits"] += int(ev_hit)
+                bucket["rank1_hits"] += int(rr == 1.0)
+                bucket["mrr_sum"] += rr
+                bucket["latencies"].append(elapsed_ms)
+                if not ev_hit:
+                    bucket["misses"].append({"corpus": corpus_key, "question": q})
+
+    results = []
+    for strat_name, bucket in strategy_totals.items():
+        results.append(
+            {
+                "strategy": strat_name,
+                "evidence_recall": round(bucket["ev_hits"] / total_queries, 4),
+                "rank1_hit_rate": round(bucket["rank1_hits"] / total_queries, 4),
+                "mrr": round(bucket["mrr_sum"] / total_queries, 4),
+                "avg_latency_ms": round(sum(bucket["latencies"]) / len(bucket["latencies"]), 2),
+                "missed_queries": len(bucket["misses"]),
+                "misses": bucket["misses"],
+            }
+        )
+
+    return {
+        "suite": "public",
+        "top_k": top_k,
+        "total_queries": total_queries,
+        "corpora": corpus_summaries,
+        "results": results,
+    }
 
 
 def compare_retrieval_strategies(pdf_path: str, top_k: int = 4) -> dict[str, Any]:
@@ -316,9 +528,32 @@ def main():
     parser.add_argument("--pdf", default="data/financial_report.pdf", help="Path to evaluation PDF")
     parser.add_argument("--ragas", action="store_true", help="Run Ragas metrics if available")
     parser.add_argument("--compare", action="store_true", help="Benchmark Dense-Only vs Hybrid vs Adaptive FlashRank")
+    parser.add_argument(
+        "--suite",
+        choices=["single", "public"],
+        default="single",
+        help="Evaluation suite: 'single' (--pdf) or 'public' (20 queries across arXiv:2005.11401 & RFC 9110)",
+    )
     parser.add_argument("--top-k", type=int, default=4, help="Top-K chunks for retrieval comparison")
     parser.add_argument("--output", default="evaluation_report.json", help="Path to save evaluation report")
     args = parser.parse_args()
+
+    if args.suite == "public":
+        print(f"Running public multi-corpus benchmark (top_k={args.top_k})...")
+        comp = run_public_benchmark(top_k=args.top_k)
+        for c in comp["corpora"]:
+            print(f"  Corpus: {c['corpus']} ({c['chunks']} chunks, {c['queries']} queries)")
+        print(f"\nResults across {comp['total_queries']} queries:")
+        for row in comp["results"]:
+            print(
+                f"  {row['strategy']:30s} | Recall@{args.top_k}: {row['evidence_recall']:.2%} | "
+                f"Rank-1: {row['rank1_hit_rate']:.2%} | MRR@{args.top_k}: {row['mrr']:.4f} | "
+                f"Misses: {row['missed_queries']}/{comp['total_queries']} | Avg Latency: {row['avg_latency_ms']:.2f} ms"
+            )
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump(comp, f, indent=2)
+        print(f"\nPublic benchmark report written to: {args.output}")
+        return
 
     if args.compare:
         print(f"Running retrieval strategy comparison on: {args.pdf} (top_k={args.top_k})")
