@@ -345,6 +345,8 @@ def _score_retrieved_docs(
 
 def run_public_benchmark(top_k: int = 4, cache_dir: str | Path = ".cache/benchmarks") -> dict[str, Any]:
     """Runs a 20-query multi-corpus comparison across public documents (arXiv:2005.11401 & IETF RFC 9110)."""
+    import tempfile
+
     from langchain_classic.retrievers import EnsembleRetriever
 
     from src.config import settings
@@ -366,55 +368,61 @@ def run_public_benchmark(top_k: int = 4, cache_dir: str | Path = ".cache/benchma
 
     corpus_summaries: list[dict[str, Any]] = []
     total_queries = 0
+    orig_chroma_dir = settings.CHROMA_DB_DIR
 
-    for corpus_key, spec in PUBLIC_BENCHMARK_CORPORA.items():
-        file_path = paths[corpus_key]
-        docs = ingestor.load_document(file_path)
-        chunks = ingestor.chunk_documents(docs)
-        builder = HybridRetrieverBuilder(chunks, collection_name=f"bench_{corpus_key}")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_chroma_dir:
+        settings.CHROMA_DB_DIR = tmp_chroma_dir
+        try:
+            for corpus_key, spec in PUBLIC_BENCHMARK_CORPORA.items():
+                file_path = paths[corpus_key]
+                docs = ingestor.load_document(file_path)
+                chunks = ingestor.chunk_documents(docs)
+                builder = HybridRetrieverBuilder(chunks, collection_name=f"bench_{corpus_key}")
 
-        dense_base = builder._build_dense_retriever()
-        dense_only = dense_base.vectorstore.as_retriever(search_kwargs={"k": top_k})
-        bm25_only = builder._build_sparse_retriever()
-        bm25_only.k = top_k
-        bm25_for_ens = builder._build_sparse_retriever()
-        static_hybrid = EnsembleRetriever(
-            retrievers=[dense_base, bm25_for_ens],
-            weights=[settings.DENSE_WEIGHT, settings.SPARSE_WEIGHT],
-        )
-        adaptive_flashrank = builder.get_hybrid_reranked_retriever()
+                dense_base = builder._build_dense_retriever()
+                dense_only = dense_base.vectorstore.as_retriever(search_kwargs={"k": top_k})
+                bm25_only = builder._build_sparse_retriever()
+                bm25_only.k = top_k
+                bm25_for_ens = builder._build_sparse_retriever()
+                static_hybrid = EnsembleRetriever(
+                    retrievers=[dense_base, bm25_for_ens],
+                    weights=[settings.DENSE_WEIGHT, settings.SPARSE_WEIGHT],
+                )
+                adaptive_flashrank = builder.get_hybrid_reranked_retriever()
 
-        _ = adaptive_flashrank.invoke("warmup query")
+                _ = adaptive_flashrank.invoke("warmup query")
 
-        queries = spec["queries"]
-        total_queries += len(queries)
-        corpus_summaries.append({"corpus": spec["title"], "chunks": len(chunks), "queries": len(queries)})
+                queries = spec["queries"]
+                total_queries += len(queries)
+                corpus_summaries.append({"corpus": spec["title"], "chunks": len(chunks), "queries": len(queries)})
 
-        runners = [
-            ("BM25-Only (Lexical)", bm25_only, False),
-            ("Dense-Only (Chroma)", dense_only, False),
-            ("Static Hybrid (BM25 + Chroma)", static_hybrid, False),
-            ("Adaptive Hybrid + FlashRank", adaptive_flashrank, True),
-        ]
+                runners = [
+                    ("BM25-Only (Lexical)", bm25_only, False),
+                    ("Dense-Only (Chroma)", dense_only, False),
+                    ("Static Hybrid (BM25 + Chroma)", static_hybrid, False),
+                    ("Adaptive Hybrid + FlashRank", adaptive_flashrank, True),
+                ]
 
-        for strat_name, retriever, is_adaptive in runners:
-            bucket = strategy_totals[strat_name]
-            for item in queries:
-                q = item["question"]
-                if is_adaptive:
-                    apply_query_retrieval_settings(retriever, q)
-                start = perf_counter()
-                raw_hits = retriever.invoke(q)
-                elapsed_ms = (perf_counter() - start) * 1000
-                hits = raw_hits[:top_k]
+                for strat_name, retriever, is_adaptive in runners:
+                    bucket = strategy_totals[strat_name]
+                    for item in queries:
+                        q = item["question"]
+                        if is_adaptive:
+                            apply_query_retrieval_settings(retriever, q)
+                        start = perf_counter()
+                        raw_hits = retriever.invoke(q)
+                        elapsed_ms = (perf_counter() - start) * 1000
+                        hits = raw_hits[:top_k]
 
-                ev_hit, _, rr = _score_retrieved_docs(hits, item["expected_terms"], expected_page=None)
-                bucket["ev_hits"] += int(ev_hit)
-                bucket["rank1_hits"] += int(rr == 1.0)
-                bucket["mrr_sum"] += rr
-                bucket["latencies"].append(elapsed_ms)
-                if not ev_hit:
-                    bucket["misses"].append({"corpus": corpus_key, "question": q})
+                        ev_hit, _, rr = _score_retrieved_docs(hits, item["expected_terms"], expected_page=None)
+                        bucket["ev_hits"] += int(ev_hit)
+                        bucket["rank1_hits"] += int(rr == 1.0)
+                        bucket["mrr_sum"] += rr
+                        bucket["latencies"].append(elapsed_ms)
+                        if not ev_hit:
+                            bucket["misses"].append({"corpus": corpus_key, "question": q})
+        finally:
+            settings.CHROMA_DB_DIR = orig_chroma_dir
 
     results = []
     for strat_name, bucket in strategy_totals.items():

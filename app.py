@@ -1,5 +1,7 @@
 import datetime
+import hashlib
 import html
+import json
 import logging
 import os
 import sys
@@ -417,8 +419,6 @@ if usage_tracker.get("date") != today_str:
     usage_tracker["date"] = today_str
     usage_tracker["count"] = 0
 
-default_pdf = BASE_DIR / "data" / "financial_report.pdf"
-
 # --- Sidebar Configuration ---
 with st.sidebar:
     st.markdown(
@@ -466,39 +466,85 @@ with st.sidebar:
         )
 
     st.subheader("Document Source")
-    uploaded_file = st.file_uploader(
-        "Upload file (.pdf, .txt, .md, .csv, .tsv)",
+    uploaded_files = st.file_uploader(
+        "Upload documents (.pdf, .txt, .md, .csv, .tsv)",
         type=["pdf", "txt", "md", "csv", "tsv"],
-        help="Uploaded documents are isolated in SHA-256 namespaced ChromaDB collections.",
+        accept_multiple_files=True,
+        help="Upload one or multiple files. Collections are isolated per workspace via SHA-256 content hashes.",
     )
 
-    doc_path = None
+    data_dir = BASE_DIR / "data"
+    supported_exts = {".pdf", ".txt", ".md", ".csv", ".tsv"}
+    available_library_files = (
+        sorted(f.name for f in data_dir.iterdir() if f.is_file() and f.suffix.lower() in supported_exts)
+        if data_dir.is_dir()
+        else []
+    )
+    default_selection = (
+        ["financial_report.pdf"] if "financial_report.pdf" in available_library_files else available_library_files[:1]
+    )
+    selected_library_files = st.multiselect(
+        "Or select from data/ library",
+        options=available_library_files,
+        default=default_selection,
+        help="Combine multiple library documents for cross-document Q&A.",
+    )
+
+    doc_paths: tuple[str, ...] = ()
     doc_hash = ""
     active_doc_name = ""
 
-    if uploaded_file is not None:
-        data_dir = BASE_DIR / "data"
+    if uploaded_files:
         data_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(uploaded_file.name).name
-        target_file = data_dir / safe_name
-        with open(target_file, "wb") as f:
-            f.write(uploaded_file.getbuffer())
-        doc_path = str(target_file)
-        doc_hash = compute_file_hash(doc_path)
-        active_doc_name = safe_name
-        st.session_state["active_doc_name"] = safe_name
-    elif default_pdf.exists():
-        doc_path = str(default_pdf)
-        doc_hash = compute_file_hash(doc_path)
-        active_doc_name = "financial_report.pdf"
-        st.session_state["active_doc_name"] = "financial_report.pdf"
+        resolved_paths = []
+        names = []
+        hashes = []
+        for uf in uploaded_files:
+            safe_name = Path(uf.name).name
+            target_file = data_dir / safe_name
+            with open(target_file, "wb") as f:
+                f.write(uf.getbuffer())
+            resolved_paths.append(str(target_file))
+            names.append(safe_name)
+            hashes.append(compute_file_hash(str(target_file)))
+        doc_paths = tuple(resolved_paths)
+        doc_hash = (
+            hashlib.sha256("|".join(sorted(hashes)).encode("utf-8")).hexdigest()[:16] if len(hashes) > 1 else hashes[0]
+        )
+        active_doc_name = (
+            names[0]
+            if len(names) == 1
+            else f"{len(names)} files ({', '.join(names[:2])}{'...' if len(names) > 2 else ''})"
+        )
+        st.session_state["active_doc_name"] = active_doc_name
+    elif selected_library_files:
+        resolved_paths = []
+        hashes = []
+        for fname in selected_library_files:
+            candidate = data_dir / Path(fname).name
+            if candidate.is_file():
+                resolved_paths.append(str(candidate))
+                hashes.append(compute_file_hash(str(candidate)))
+        if resolved_paths:
+            doc_paths = tuple(resolved_paths)
+            doc_hash = (
+                hashlib.sha256("|".join(sorted(hashes)).encode("utf-8")).hexdigest()[:16]
+                if len(hashes) > 1
+                else hashes[0]
+            )
+            active_doc_name = (
+                selected_library_files[0]
+                if len(selected_library_files) == 1
+                else f"{len(selected_library_files)} files ({', '.join(selected_library_files[:2])}{'...' if len(selected_library_files) > 2 else ''})"
+            )
+            st.session_state["active_doc_name"] = active_doc_name
 
     if active_doc_name:
         st.markdown(
             f"""
             <div class="status-card" style="margin-top:0.5rem;">
                 <div class="status-row">
-                    <span style="font-size:0.76rem;color:#94A3B8;">Indexed File</span>
+                    <span style="font-size:0.76rem;color:#94A3B8;">Indexed Workspace</span>
                     <span class="meta-line" style="margin:0;">{html.escape(doc_hash)}</span>
                 </div>
                 <p style="font-size:0.83rem;font-weight:600;color:#F8FAFC;margin:0.15rem 0 0 0;word-break:break-word;">
@@ -531,6 +577,14 @@ with st.sidebar:
             value=settings.RERANK_TOP_N,
             help="Candidate chunks passed to FlashRank cross-encoder.",
         )
+        score_threshold = st.slider(
+            "Confidence Score Threshold",
+            min_value=0.0,
+            max_value=0.95,
+            value=float(settings.SCORE_THRESHOLD),
+            step=0.05,
+            help="Minimum blended relevance score required before passing chunks to the LLM.",
+        )
         temperature = st.slider(
             "LLM Temperature",
             min_value=0.0,
@@ -540,26 +594,41 @@ with st.sidebar:
             help="Lower values yield more deterministic, grounded answers.",
         )
         settings.RERANK_TOP_N = rerank_top_n
+        settings.SCORE_THRESHOLD = score_threshold
         settings.TEMPERATURE = temperature
 
+    export_fmt = st.radio("Export Format", options=["Markdown", "JSON"], horizontal=True)
     col_exp, col_clr = st.columns(2)
     with col_exp:
         if st.session_state.get("messages"):
-            export_text = "# Conversation & Retrieval Audit Report\n\n"
-            export_text += f"**Document:** {st.session_state.get('active_doc_name', 'Document')}\n"
-            export_text += f"**Timestamp:** {datetime.datetime.now().isoformat()}\n\n---\n\n"
-            for msg in st.session_state.messages:
-                role = "User" if msg["role"] == "user" else "Assistant"
-                export_text += f"### {role}\n{msg['content']}\n\n"
+            if export_fmt == "Markdown":
+                export_payload = "# Conversation & Retrieval Audit Report\n\n"
+                export_payload += f"**Workspace:** {st.session_state.get('active_doc_name', 'Document')}\n"
+                export_payload += f"**Timestamp:** {datetime.datetime.now().isoformat()}\n\n---\n\n"
+                for msg in st.session_state.messages:
+                    role = "User" if msg["role"] == "user" else "Assistant"
+                    export_payload += f"### {role}\n{msg['content']}\n\n"
+                export_ext, export_mime = "md", "text/markdown"
+            else:
+                export_payload = json.dumps(
+                    {
+                        "workspace": st.session_state.get("active_doc_name", "Document"),
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "messages": st.session_state.messages,
+                    },
+                    indent=2,
+                )
+                export_ext, export_mime = "json", "application/json"
+
             st.download_button(
-                "Export (.md)",
-                data=export_text,
-                file_name=f"rag_audit_{datetime.date.today()}.md",
-                mime="text/markdown",
+                f"Export (.{export_ext})",
+                data=export_payload,
+                file_name=f"rag_audit_{datetime.date.today()}.{export_ext}",
+                mime=export_mime,
                 use_container_width=True,
             )
         else:
-            st.button("Export (.md)", disabled=True, use_container_width=True)
+            st.button("Export", disabled=True, use_container_width=True)
 
     with col_clr:
         if st.button("Clear Chat", use_container_width=True):
@@ -572,11 +641,11 @@ with st.sidebar:
     )
 
 
-@st.cache_resource(show_spinner="Indexing document and loading FlashRank cross-encoder...")
-def get_pipeline(path: str, content_hash: str):
+@st.cache_resource(show_spinner="Indexing workspace and loading FlashRank cross-encoder...")
+def get_pipeline(paths: tuple[str, ...], content_hash: str):
     from src.pipeline import RAGPipeline
 
-    return RAGPipeline(path)
+    return RAGPipeline(list(paths))
 
 
 # --- Top Hero Bar ---
@@ -621,12 +690,12 @@ if not active_key:
         "Host API Key Required: GROQ_API_KEY is not configured in .env or Streamlit Cloud Secrets. "
         "Add your key at Streamlit Cloud > App Settings > Secrets to activate document querying."
     )
-elif doc_path and os.path.exists(doc_path):
+elif doc_paths and all(os.path.exists(p) for p in doc_paths):
     try:
-        pipeline = get_pipeline(doc_path, doc_hash)
+        pipeline = get_pipeline(doc_paths, doc_hash)
         doc_pages = pipeline.metrics.get("document_pages", 1)
         doc_chunks = pipeline.metrics.get("chunks_created", 1)
-        ext_badge = Path(active_doc_name).suffix.upper().lstrip(".") or "DOC"
+        ext_badge = Path(doc_paths[0]).suffix.upper().lstrip(".") if len(doc_paths) == 1 else f"{len(doc_paths)} FILES"
         adaptive_mode = "Adaptive" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Static"
 
         st.markdown(

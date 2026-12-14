@@ -57,13 +57,12 @@ flowchart TD
 
 ## Core Capabilities
 
-- **Multi-Format Ingestion & Table Extraction:** Parses layout-rich PDFs (`PyMuPDF` with Markdown table reconstruction) alongside `.txt`, `.md`, `.csv`, and `.tsv` files.
-- **Document-Isolated Vector Stores:** Namespaces ChromaDB collections with SHA-256 content hashes so uploaded files never contaminate each other.
-- **Query-Adaptive Hybrid Weighting:** Automatically shifts Ensemble weights toward BM25 (`0.3 dense / 0.7 sparse`) for numeric, currency, and quarter/date queries, and toward dense embeddings (`0.7 dense / 0.3 sparse`) for conceptual questions.
-- **Compound Query Decomposition & Semantic Cache:** Splits multi-clause queries into focused sub-queries, deduplicates candidates, and caches standalone answers keyed by document hash and live tuning parameters.
-- **Cross-Encoder Reranking & Live Telemetry:** Reranks retrieved chunks with `FlashRank` (`ms-marco-TinyBERT-L-2-v2`) and displays latency, cache status, active hybrid weights, and inspectable relevance scores.
-- **API & Prompt Security Guardrails:** Enforces prompt-injection regex inspection, payload size limits (500-char queries, 50 MB uploads), CWE-22 path sanitization, duplicate-request debouncing, per-session/daily quotas, and credential redaction (`gsk_...`, bearer tokens, local paths).
-- **Dual Interfaces & Evaluation:** Includes the Streamlit UI (`app.py`), FastAPI REST + SSE streaming service (`src/api.py`), and automated benchmarking (`src/evaluate.py`).
+- **Multi-Document Workspaces & Table Extraction:** Upload or combine multiple files (`.pdf` with `PyMuPDF` Markdown table reconstruction, `.txt`, `.md`, `.csv`, `.tsv`) inside SHA-256 isolated ChromaDB collections without duplicate-chunk pollution.
+- **Compound-Token Hybrid Search + FlashRank Fusion:** Preserves technical identifiers (`15.4.9`, `BART-large`, `42.7%`) in BM25, adjusts Dense vs. Sparse weights per query (`0.3/0.7` vs. `0.7/0.3`), blends hybrid RRF rank priors with `FlashRank` cross-encoder scores, and filters low-confidence chunks via `SCORE_THRESHOLD`.
+- **Compound Query Decomposition & LRU/TTL Semantic Cache:** Splits multi-clause questions into sub-queries, deduplicates candidates, and caches answers in a thread-safe `OrderedDict` LRU cache with configurable TTL expiration (`CACHE_TTL_SECONDS`).
+- **Dual Interfaces, Telemetry & Audit Export:** Streamlit UI (`app.py`) with live weight/cache telemetry chips, evidence cards, and Markdown/JSON audit export, plus a FastAPI REST + SSE service (`src/api.py`) supporting `/upload`, `/query`, `/stream`, `/documents/{doc_id}`, and `/metrics`.
+- **API & Prompt Security Guardrails:** Enforces prompt-injection regex filters, payload caps (`500`-char queries, `50 MB` uploads), CWE-22 path whitelisting, constant-time opt-in `API_AUTH_TOKEN` (`Bearer` / `X-API-Key`) verification, per-IP sliding-window RPM rate limits, configurable CORS, and secret redaction.
+- **Automated Evaluation:** Reproducible 20-query public multi-corpus benchmark (`--suite public`) and custom PDF comparison (`--compare`) in `src/evaluate.py`.
 
 ---
 
@@ -107,13 +106,14 @@ uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 Open `http://localhost:8000/docs` for interactive Swagger documentation.
 
 ```bash
-# Health check
+# Health check & runtime metrics
 curl http://localhost:8000/health
+curl http://localhost:8000/metrics
 
 # Upload a document (.pdf, .txt, .md, .csv, .tsv)
 curl -X POST "http://localhost:8000/upload" -F "file=@data/financial_report.pdf"
 
-# Synchronous Q&A
+# Synchronous Q&A (add -H "Authorization: Bearer <token>" if API_AUTH_TOKEN is set)
 curl -X POST "http://localhost:8000/query" \
   -H "Content-Type: application/json" \
   -d '{"question": "What was the total revenue in Q4 2025?", "document_path": "data/financial_report.pdf", "chat_history": []}'
@@ -122,6 +122,9 @@ curl -X POST "http://localhost:8000/query" \
 curl -N -X POST "http://localhost:8000/stream" \
   -H "Content-Type: application/json" \
   -d '{"question": "Summarize operational risks for FY2026.", "document_path": "data/financial_report.pdf", "chat_history": []}'
+
+# Evict a loaded pipeline from memory
+curl -X DELETE "http://localhost:8000/documents/<doc_id>"
 ```
 
 **3. Docker Compose (UI + API)**
@@ -143,15 +146,15 @@ Instead of evaluating only on toy 1-page samples, `src/evaluate.py --suite publi
 
 | Retrieval Strategy | Evidence Recall@4 | Rank-1 Hit@4 | MRR@4 | Missed Queries | Avg Latency |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BM25-Only (Lexical) | 85.00% | 60.00% | 0.6875 | 3 / 20 | 1.32 ms |
-| Dense-Only (`all-MiniLM-L6-v2` + Chroma) | 55.00% | 45.00% | 0.4667 | 9 / 20 | 16.68 ms |
-| Static Hybrid (BM25 + Dense, 0.5 / 0.5) | 60.00% | 40.00% | 0.4833 | 8 / 20 | 21.60 ms |
-| **Adaptive Hybrid + FlashRank Rerank** | **80.00%** | **45.00%** | **0.5542** | **4 / 20** | 117.94 ms |
+| BM25-Only (Lexical, Compound Tokens) | 75.00% | 65.00% | 0.6917 | 5 / 20 | 1.84 ms |
+| Dense-Only (`all-MiniLM-L6-v2` + Chroma) | 60.00% | 45.00% | 0.5000 | 8 / 20 | 37.12 ms |
+| Static Hybrid (BM25 + Dense, 0.5 / 0.5) | 75.00% | 45.00% | 0.5292 | 5 / 20 | 38.00 ms |
+| **Adaptive Hybrid + FlashRank Fusion** | **85.00%** | **50.00%** | **0.5958** | **3 / 20** | 186.40 ms |
 
 **Key Takeaways & Honest Error Analysis:**
-- **Dense-Only** (`all-MiniLM-L6-v2`) struggles on exact HTTP section IDs (`15.4.9`, `13.2.2`), status codes (`308`), and paper table figures (`44.5`, `400M`), missing **9/20** queries.
-- **BM25-Only** achieves strong recall (`85.00%`) on exact RFC/technical identifiers, but misses semantic questions where query phrasing differs from text (e.g., `"How does DPR compute document retrieval probabilities using BERT encoders?"`).
-- **Adaptive Hybrid + FlashRank** cuts misses by more than half vs. Dense-Only (`9/20 -> 4/20`, raising Evidence Recall@4 from **55.00% to 80.00%** and MRR@4 from **0.4667 to 0.5542**), while remaining failures show where compact cross-encoders (`ms-marco-TinyBERT-L-2-v2`) occasionally down-rank raw numeric tables or section headers.
+- **Dense-Only** (`all-MiniLM-L6-v2`) struggles on exact HTTP section IDs (`15.4.9`, `13.2.2`), status codes (`308`), and dense paper table numbers, missing **8/20** queries.
+- **BM25-Only** achieves strong precision on technical identifiers (`65.00%` Rank-1), but misses semantic paraphrases and multi-concept questions (`5/20` misses).
+- **Adaptive Hybrid + FlashRank Fusion** (blending RRF rank priors with FlashRank cross-encoder scores and compound identifier tokenization) achieves the highest overall **Evidence Recall@4 (`85.00%`)**, cutting misses from **8/20 to 3/20** vs. Dense-Only (+25 pts recall) and improving MRR@4 over Static Hybrid (`0.5292 -> 0.5958`). Remaining misses (`3/20`) occur on dense multi-column table figures (`Table 1` scores) and deeply nested normative headings (`Section 13.2.2`).
 
 Reproduce this benchmark locally (downloads and caches public files into `.cache/benchmarks/`):
 ```bash

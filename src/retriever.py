@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import sys
@@ -15,12 +16,9 @@ except ImportError:
     pass
 
 try:
-    from langchain.retrievers import ContextualCompressionRetriever, EnsembleRetriever
+    from langchain.retrievers import EnsembleRetriever
 except ImportError:
-    from langchain_classic.retrievers import (
-        ContextualCompressionRetriever,
-        EnsembleRetriever,
-    )
+    from langchain_classic.retrievers import EnsembleRetriever
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
@@ -89,11 +87,66 @@ def apply_query_retrieval_settings(retriever: Any, query: str) -> tuple[float, f
     if isinstance(base_retriever, EnsembleRetriever):
         base_retriever.weights = [d_weight, s_weight]
 
+    if hasattr(retriever, "top_n") and isinstance(getattr(retriever, "top_n", None), int):
+        retriever.top_n = max(1, int(settings.RERANK_TOP_N))
+
     compressor = getattr(retriever, "base_compressor", None)
     if compressor is not None and isinstance(getattr(compressor, "top_n", None), int):
-        compressor.top_n = max(1, int(settings.RERANK_TOP_N))
+        # Preserve enough reranked candidates for hybrid-rerank fusion unless using plain compression
+        if isinstance(retriever, HybridFlashrankRetriever):
+            compressor.top_n = max(12, int(settings.RERANK_TOP_N) * 3)
+        else:
+            compressor.top_n = max(1, int(settings.RERANK_TOP_N))
 
     return d_weight, s_weight
+
+
+class HybridFlashrankRetriever(BaseRetriever):
+    """Combines EnsembleRetriever candidates with FlashRank reranking and RRF rank-prior fusion."""
+
+    base_retriever: Any
+    base_compressor: Any
+    top_n: int = 4
+    rerank_weight: float = 0.70
+
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun | None = None
+    ) -> list[Document]:
+        candidates = list(self.base_retriever.invoke(query))
+        if not candidates:
+            return []
+
+        pool_size = len(candidates)
+        if hasattr(self.base_compressor, "top_n"):
+            self.base_compressor.top_n = pool_size
+
+        rank_priors: dict[str, float] = {}
+        for idx, doc in enumerate(candidates):
+            sig = doc.page_content.strip()[:160]
+            if sig not in rank_priors:
+                rank_priors[sig] = 1.0 / (1.0 + 0.35 * idx)
+
+        reranked = list(self.base_compressor.compress_documents(candidates, query))
+        if not reranked:
+            return candidates[: self.top_n]
+
+        scored: list[tuple[float, Document]] = []
+        prior_weight = max(0.0, 1.0 - self.rerank_weight)
+        for doc in reranked:
+            sig = doc.page_content.strip()[:160]
+            ce_score = float(doc.metadata.get("relevance_score", getattr(doc, "relevance_score", 0.0)) or 0.0)
+            prior = rank_priors.get(sig, 0.0)
+            blended = (self.rerank_weight * ce_score) + (prior_weight * prior)
+            doc.metadata["cross_encoder_score"] = round(ce_score, 4)
+            doc.metadata["relevance_score"] = round(blended, 4)
+            try:
+                object.__setattr__(doc, "relevance_score", round(blended, 4))
+            except Exception:
+                pass
+            scored.append((blended, doc))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [doc for _, doc in scored[: max(1, int(self.top_n))]]
 
 
 class BM25RetrieverAdapter(BaseRetriever):
@@ -109,7 +162,10 @@ class BM25RetrieverAdapter(BaseRetriever):
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
-        return re.findall(r"\w+", (text or "").lower())
+        lower = (text or "").lower()
+        base_tokens = re.findall(r"\w+", lower)
+        compound_tokens = re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)+%?", lower)
+        return compound_tokens + base_tokens
 
     def _get_relevant_documents(
         self, query: str, *, run_manager: CallbackManagerForRetrieverRun | None = None
@@ -153,12 +209,15 @@ class HybridRetrieverBuilder:
             raise ValueError("At least one document is required to build the retriever.")
         self.documents = documents
 
-        # Isolate Chroma collection by document ID or explicit name to prevent cross-contamination
-        doc_id = documents[0].metadata.get("doc_id") if documents else None
+        # Isolate Chroma collection across single or multi-document workspaces
+        unique_doc_ids = sorted({str(d.metadata.get("doc_id")) for d in documents if d.metadata.get("doc_id")})
         if collection_name:
             self.collection_name = collection_name
-        elif doc_id:
-            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{doc_id}"
+        elif len(unique_doc_ids) == 1:
+            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{unique_doc_ids[0]}"
+        elif len(unique_doc_ids) > 1:
+            combined_hash = hashlib.sha256("|".join(unique_doc_ids).encode("utf-8")).hexdigest()[:16]
+            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_ws_{combined_hash}"
         else:
             self.collection_name = settings.CHROMA_COLLECTION_NAME
 
@@ -177,15 +236,17 @@ class HybridRetrieverBuilder:
         return cls._embeddings_cache
 
     def _build_dense_retriever(self):
-        """Initializes Chroma Vector Store for semantic search with isolated collection."""
+        """Initializes Chroma Vector Store for semantic search without duplicating existing chunks."""
         from langchain_chroma import Chroma
 
-        vectorstore = Chroma.from_documents(
-            documents=self.documents,
-            embedding=self.embeddings,
-            persist_directory=str(Path(settings.CHROMA_DB_DIR)),
+        persist_dir = str(Path(settings.CHROMA_DB_DIR))
+        vectorstore = Chroma(
+            persist_directory=persist_dir,
+            embedding_function=self.embeddings,
             collection_name=self.collection_name,
         )
+        if vectorstore._collection.count() == 0:
+            vectorstore.add_documents(self.documents)
         return vectorstore.as_retriever(search_kwargs={"k": settings.DENSE_K})
 
     def _build_sparse_retriever(self):
@@ -222,16 +283,17 @@ class HybridRetrieverBuilder:
         try:
             compressor = FlashrankRerank(
                 model=settings.RERANK_MODEL,
-                top_n=min(settings.RERANK_TOP_N, len(self.documents)),
+                top_n=min(max(12, settings.RERANK_TOP_N * 3), len(self.documents)),
             )
-            compression_retriever = ContextualCompressionRetriever(
-                base_compressor=compressor,
+            hybrid_retriever = HybridFlashrankRetriever(
                 base_retriever=ensemble,
+                base_compressor=compressor,
+                top_n=min(settings.RERANK_TOP_N, len(self.documents)),
             )
             logger.info(
                 "Hybrid + FlashRank retriever initialized successfully for collection: %s", self.collection_name
             )
-            return compression_retriever
+            return hybrid_retriever
         except Exception as exc:  # pragma: no cover - exercised in runtime integration
             logger.warning("FlashRank reranking failed, using hybrid fallback retriever. Error: %s", exc)
             return ensemble

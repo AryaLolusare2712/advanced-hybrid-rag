@@ -144,3 +144,47 @@ def test_delete_document_returns_404_for_unknown_doc_id():
     response = client.delete("/documents/nonexistent_doc")
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
+
+
+def test_metrics_endpoint_reports_telemetry():
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    data = response.json()
+    assert "total_requests" in data
+    assert "total_queries" in data
+    assert "cache_hits" in data
+    assert "cache_stats" in data
+    assert "X-Process-Time-Ms" in response.headers
+
+
+def test_api_auth_enforced_when_token_configured(monkeypatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "API_AUTH_TOKEN", "super-secret-token-123")
+    unauth = client.get("/documents")
+    assert unauth.status_code == 401
+
+    wrong = client.get("/documents", headers={"Authorization": "Bearer wrong"})
+    assert wrong.status_code == 401
+
+    bearer_ok = client.get("/documents", headers={"Authorization": "Bearer super-secret-token-123"})
+    assert bearer_ok.status_code == 200
+
+    xkey_ok = client.get("/metrics", headers={"X-API-Key": "super-secret-token-123"})
+    assert xkey_ok.status_code == 200
+
+
+def test_api_rate_limit_enforced(monkeypatch):
+    from src.api import _REQUEST_WINDOWS
+    from src.config import settings
+
+    _REQUEST_WINDOWS.clear()
+    monkeypatch.setattr(settings, "API_RATE_LIMIT_RPM", 2)
+
+    r1 = client.post("/upload", files={"file": ("bad.exe", b"x", "application/octet-stream")})
+    r2 = client.post("/upload", files={"file": ("bad.exe", b"x", "application/octet-stream")})
+    r3 = client.post("/upload", files={"file": ("bad.exe", b"x", "application/octet-stream")})
+
+    assert r1.status_code == 400
+    assert r2.status_code == 400
+    assert r3.status_code == 429

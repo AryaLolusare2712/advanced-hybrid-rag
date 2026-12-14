@@ -147,3 +147,80 @@ def test_public_benchmark_corpora_definitions():
     assert "rfc9110" in PUBLIC_BENCHMARK_CORPORA
     total_q = sum(len(spec["queries"]) for spec in PUBLIC_BENCHMARK_CORPORA.values())
     assert total_q == 20
+
+
+def test_query_cache_lru_and_ttl():
+    import time
+
+    cache = QueryCache(max_size=2, ttl_seconds=0.05)
+    cache.set("d1", "q1", {"answer": "a1"})
+    cache.set("d1", "q2", {"answer": "a2"})
+    assert cache.get("d1", "q1") == {"answer": "a1"}  # promotes q1 over q2
+    cache.set("d1", "q3", {"answer": "a3"})  # should evict q2 (LRU)
+    assert cache.get("d1", "q2") is None
+    assert cache.get("d1", "q1") == {"answer": "a1"}
+
+    stats = cache.stats()
+    assert stats["hits"] == 2
+    assert stats["misses"] == 1
+
+    time.sleep(0.08)
+    assert cache.get("d1", "q1") is None  # expired via TTL
+
+
+def test_bm25_preserves_compound_identifiers():
+    from langchain_core.documents import Document
+
+    from src.retriever import BM25RetrieverAdapter
+
+    docs = [
+        Document(page_content="Section 15.4.9 defines 308 Permanent Redirect semantics."),
+        Document(page_content="Section 15 describes general rules for status 4 and 9."),
+    ]
+    bm25 = BM25RetrieverAdapter(docs, k=1)
+    hits = bm25.invoke("Section 15.4.9")
+    assert len(hits) == 1
+    assert "15.4.9" in hits[0].page_content
+
+
+def test_score_threshold_filters_low_confidence_chunks(monkeypatch):
+    from langchain_core.documents import Document
+
+    from src.config import settings
+
+    high_doc = Document(page_content="High confidence evidence", metadata={"relevance_score": 0.85})
+    low_doc = Document(page_content="Weak noisy chunk", metadata={"relevance_score": 0.15})
+
+    pipe = object.__new__(RAGPipeline)
+    mock_ret = MagicMock()
+    mock_ret.invoke.return_value = [high_doc, low_doc]
+    pipe.retriever = mock_ret
+
+    monkeypatch.setattr(settings, "SCORE_THRESHOLD", 0.5)
+    filtered = pipe.retrieve_chunks("revenue")
+    assert len(filtered) == 1
+    assert filtered[0].page_content == "High confidence evidence"
+
+
+def test_hybrid_flashrank_retriever_blends_rrf_prior_and_ce_score():
+    from langchain_core.documents import Document
+
+    from src.retriever import HybridFlashrankRetriever
+
+    d0 = Document(page_content="First ensemble candidate [15.4.9]", metadata={"page_number": 1})
+    d1 = Document(page_content="Second candidate", metadata={"page_number": 2})
+
+    mock_ensemble = MagicMock()
+    mock_ensemble.invoke.return_value = [d0, d1]
+
+    mock_ce = MagicMock()
+    # Suppose cross-encoder gives d1 slightly higher score, while d0 was Rank #1 in RRF
+    d0_ce = Document(page_content=d0.page_content, metadata={"page_number": 1, "relevance_score": 0.65})
+    d1_ce = Document(page_content=d1.page_content, metadata={"page_number": 2, "relevance_score": 0.72})
+    mock_ce.compress_documents.return_value = [d1_ce, d0_ce]
+
+    ret = HybridFlashrankRetriever(base_retriever=mock_ensemble, base_compressor=mock_ce, top_n=2)
+    out = ret.invoke("Section 15.4.9")
+    assert len(out) == 2
+    assert out[0].page_content == d0.page_content  # RRF prior boosts Rank #1 exact candidate above d1
+    assert out[0].metadata["relevance_score"] > out[1].metadata["relevance_score"]

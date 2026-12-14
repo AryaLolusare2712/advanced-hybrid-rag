@@ -1,10 +1,14 @@
+import hmac
 import json
 import logging
 import os
 import re
+import threading
+import time
+from collections import defaultdict
 from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -21,14 +25,15 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 app = FastAPI(
     title="Advanced Production Hybrid RAG Engine API",
     description="Open-source REST & SSE Streaming API for document-grounded hybrid Q&A.",
-    version="1.1.0",
+    version="1.2.0",
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
 )
 
+_allowed_origins = [o.strip() for o in settings.CORS_ALLOW_ORIGINS.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -36,6 +41,73 @@ app.add_middleware(
 # In-memory pipeline registry: doc_id -> RAGPipeline
 _PIPELINE_REGISTRY: dict[str, RAGPipeline] = {}
 DATA_DIR = os.path.normpath(os.path.abspath("data"))
+
+# Thread-safe rate limit and telemetry state
+_RATE_LOCK = threading.Lock()
+_REQUEST_WINDOWS: dict[str, list[float]] = defaultdict(list)
+
+_METRICS_LOCK = threading.Lock()
+_API_METRICS = {
+    "total_requests": 0,
+    "total_queries": 0,
+    "cache_hits": 0,
+    "total_uploads": 0,
+    "query_latency_sum_ms": 0.0,
+}
+
+
+@app.middleware("http")
+async def request_timing_middleware(request: Request, call_next):
+    start = time.perf_counter()
+    with _METRICS_LOCK:
+        _API_METRICS["total_requests"] += 1
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
+    return response
+
+
+def verify_api_auth(request: Request) -> None:
+    """Validates Bearer or X-API-Key credentials when API_AUTH_TOKEN is configured."""
+    expected_token = (settings.API_AUTH_TOKEN or "").strip()
+    if not expected_token:
+        return
+
+    provided = ""
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    elif request.headers.get("x-api-key"):
+        provided = request.headers.get("x-api-key", "").strip()
+
+    if not provided or not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: Missing or invalid API authentication token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def enforce_rate_limit(request: Request) -> None:
+    """Enforces sliding-window per-IP RPM limits when API_RATE_LIMIT_RPM > 0."""
+    rpm_limit = int(getattr(settings, "API_RATE_LIMIT_RPM", 0) or 0)
+    if rpm_limit <= 0:
+        return
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _RATE_LOCK:
+        recent = [ts for ts in _REQUEST_WINDOWS[client_ip] if ts > cutoff]
+        if len(recent) >= rpm_limit:
+            _REQUEST_WINDOWS[client_ip] = recent
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({rpm_limit} requests per minute).",
+                headers={"Retry-After": "60"},
+            )
+        recent.append(now)
+        _REQUEST_WINDOWS[client_ip] = recent
 
 
 def get_safe_data_path(user_input_path: str) -> str:
@@ -72,7 +144,10 @@ class Message(BaseModel):
 class QueryRequest(BaseModel):
     question: str = Field(..., description="User query about the document")
     doc_id: str | None = Field(None, description="Document ID returned during upload")
-    document_path: str | None = Field(None, description="Path or filename of PDF inside data/")
+    document_path: str | None = Field(None, description="Path or filename inside data/")
+    document_paths: list[str] | None = Field(
+        None, description="Optional list of filenames inside data/ for multi-doc Q&A"
+    )
     chat_history: list[Message] = Field(default_factory=list, description="Prior conversation turns")
 
     @field_validator("question")
@@ -116,19 +191,24 @@ class DocumentEvictionResponse(BaseModel):
     detail: str
 
 
-def _get_or_create_pipeline(doc_id: str | None, doc_path: str | None) -> RAGPipeline:
+def _get_or_create_pipeline(
+    doc_id: str | None,
+    doc_path: str | None,
+    doc_paths: list[str] | None = None,
+) -> RAGPipeline:
     if doc_id and doc_id in _PIPELINE_REGISTRY:
         return _PIPELINE_REGISTRY[doc_id]
 
-    if not doc_path and doc_id:
-        for d_id, pipe in _PIPELINE_REGISTRY.items():
-            if d_id == doc_id:
-                return pipe
+    if doc_paths:
+        safe_targets = [get_safe_data_path(p) for p in doc_paths]
+        pipeline = RAGPipeline(safe_targets)
+        _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        return pipeline
 
     if not doc_path:
         raise HTTPException(
             status_code=400,
-            detail="Document not found. Please provide a valid doc_id or document_path.",
+            detail="Document not found. Please provide a valid doc_id, document_path, or document_paths.",
         )
 
     safe_target_path = get_safe_data_path(doc_path)
@@ -148,10 +228,29 @@ def healthcheck():
         "supported_formats": sorted(SUPPORTED_EXTENSIONS),
         "adaptive_retrieval": settings.ENABLE_ADAPTIVE_RETRIEVAL,
         "query_cache": settings.ENABLE_QUERY_CACHE,
+        "auth_enabled": bool(settings.API_AUTH_TOKEN),
     }
 
 
-@app.get("/documents", response_model=list[DocumentInfo])
+@app.get("/metrics", dependencies=[Depends(verify_api_auth)])
+def get_metrics():
+    with _METRICS_LOCK:
+        total_q = _API_METRICS["total_queries"]
+        avg_ms = round(_API_METRICS["query_latency_sum_ms"] / total_q, 2) if total_q else 0.0
+        snapshot = {
+            "total_requests": _API_METRICS["total_requests"],
+            "total_queries": total_q,
+            "cache_hits": _API_METRICS["cache_hits"],
+            "cache_hit_rate": round(_API_METRICS["cache_hits"] / total_q, 4) if total_q else 0.0,
+            "total_uploads": _API_METRICS["total_uploads"],
+            "avg_query_latency_ms": avg_ms,
+            "loaded_documents": len(_PIPELINE_REGISTRY),
+            "cache_stats": RAGPipeline._shared_cache.stats(),
+        }
+    return snapshot
+
+
+@app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(verify_api_auth)])
 def list_documents():
     docs = []
     for doc_id, pipe in _PIPELINE_REGISTRY.items():
@@ -167,14 +266,17 @@ def list_documents():
     return docs
 
 
-@app.delete("/documents/{doc_id}", response_model=DocumentEvictionResponse)
+@app.delete(
+    "/documents/{doc_id}",
+    response_model=DocumentEvictionResponse,
+    dependencies=[Depends(verify_api_auth)],
+)
 def delete_document(doc_id: str):
-    if doc_id not in _PIPELINE_REGISTRY:
+    if _PIPELINE_REGISTRY.pop(doc_id, None) is None:
         raise HTTPException(
             status_code=404,
             detail=f"Document '{doc_id}' not found in pipeline registry.",
         )
-    _PIPELINE_REGISTRY.pop(doc_id)
     return DocumentEvictionResponse(
         doc_id=doc_id,
         evicted=True,
@@ -182,7 +284,11 @@ def delete_document(doc_id: str):
     )
 
 
-@app.post("/upload", response_model=DocumentInfo)
+@app.post(
+    "/upload",
+    response_model=DocumentInfo,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
 async def upload_document(file: UploadFile = File(...)):
     raw_filename = file.filename or "upload.pdf"
     clean_name = re.sub(r"[^a-zA-Z0-9_\-\. ]", "_", os.path.basename(raw_filename))
@@ -210,6 +316,8 @@ async def upload_document(file: UploadFile = File(...)):
     try:
         pipeline = RAGPipeline(destination_path)
         _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        with _METRICS_LOCK:
+            _API_METRICS["total_uploads"] += 1
         return DocumentInfo(
             doc_id=pipeline.doc_id,
             filename=clean_name,
@@ -222,16 +330,29 @@ async def upload_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=f"Failed to process document: {sanitize_error_message(exc)}")
 
 
-@app.post("/query", response_model=QueryResponse)
+@app.post(
+    "/query",
+    response_model=QueryResponse,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
 def query_document(req: QueryRequest):
-    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path)
+    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path, req.document_paths)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
 
+    start = time.perf_counter()
     try:
         res = pipeline.generate_answer(req.question, history_dicts)
     except Exception as exc:
         logger.exception("Query execution failed")
         raise HTTPException(status_code=502, detail=f"Query failed: {sanitize_error_message(exc)}")
+
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    is_cached = bool(res.get("cached", False))
+    with _METRICS_LOCK:
+        _API_METRICS["total_queries"] += 1
+        _API_METRICS["query_latency_sum_ms"] += elapsed_ms
+        if is_cached:
+            _API_METRICS["cache_hits"] += 1
 
     sources = [
         SourceItem(
@@ -248,20 +369,27 @@ def query_document(req: QueryRequest):
         answer=res["answer"],
         sources=sources,
         doc_id=pipeline.doc_id,
-        cached=bool(res.get("cached", False)),
+        cached=is_cached,
     )
 
 
-@app.post("/stream")
+@app.post(
+    "/stream",
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
 def stream_document_query(req: QueryRequest):
-    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path)
+    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path, req.document_paths)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
 
     retrieved_docs = pipeline.retrieve_chunks(req.question, history_dicts)
 
     def event_generator():
-        for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
-            yield f"data: {json.dumps({'token': token})}\n\n"
-        yield "data: [DONE]\n\n"
+        try:
+            for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
+                yield f"data: {json.dumps({'token': token})}\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as exc:
+            logger.exception("Streaming generation failed")
+            yield f"data: {json.dumps({'error': sanitize_error_message(exc)})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
