@@ -7,7 +7,7 @@ Start the local server:
 uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-If `API_AUTH_TOKEN` is configured in `.env`, pass either `Authorization: Bearer <token>` or `X-API-Key: <token>` on `/upload`, `/query`, `/stream`, `/documents`, and `/metrics`.
+If `API_AUTH_TOKEN` is configured in `.env`, pass either `Authorization: Bearer <token>` or `X-API-Key: <token>` on `/upload`, `/query`, `/stream`, `/documents`, `/cache/clear`, and `/metrics`. Every response also includes `X-Request-ID` and `X-Process-Time-Ms` headers for traceability.
 
 ---
 
@@ -42,26 +42,34 @@ with httpx.Client(base_url=BASE_URL, headers=HEADERS, timeout=60.0) as client:
         },
     ).json()
     print("Answer:", res["answer"])
+    print("Citation Verification:", res["citation_verification"])
     print("Sources:", [(s["file"], s["page"], s["score"]) for s in res["sources"]])
 
-    # 4. Inspect runtime metrics
+    # 4. Inspect runtime metrics and clear cache if needed
     print("Metrics:", client.get("/metrics").json())
+    print("Cache cleared:", client.post("/cache/clear").json())
 
-    # 5. Evict document pipeline from memory
+    # 5. Evict document pipeline from memory and disk persistence
     print("Evicted:", client.delete(f"/documents/{doc_id}").json())
 ```
 
-### 2. Multi-Document Workspace Query
+### 2. Multi-Document Workspace Creation & Query
 
 ```python
 import httpx
 
 with httpx.Client(base_url="http://localhost:8000", timeout=60.0) as client:
+    ws = client.post(
+        "/documents/workspace",
+        json={"document_paths": ["financial_report.pdf", "Research_paper_2 (1).pdf"]},
+    ).json()
+    print(f"Created workspace {ws['doc_id']} with files:", ws["files"])
+
     res = client.post(
         "/query",
         json={
             "question": "Compare the key findings across all active reports.",
-            "document_paths": ["financial_report.pdf", "Research_paper_2 (1).pdf"],
+            "doc_id": ws["doc_id"],
             "chat_history": [],
         },
     ).json()
@@ -70,7 +78,7 @@ with httpx.Client(base_url="http://localhost:8000", timeout=60.0) as client:
 
 ### 3. Streaming Responses via SSE (`/stream`)
 
-The `/stream` endpoint emits token deltas (`{"token": "..."}`), followed by a final citation frame (`{"sources": [...], "doc_id": "...", "retrieval_meta": {...}}`) and `[DONE]`.
+The `/stream` endpoint emits token deltas (`{"token": "..."}`), followed by a final citation frame (`{"sources": [...], "doc_id": "...", "cached": false, "retrieval_meta": {...}, "citation_verification": {...}}`) and `[DONE]`.
 
 ```python
 import json

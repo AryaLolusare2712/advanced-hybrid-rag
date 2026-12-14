@@ -32,6 +32,9 @@ class Settings:
     DEVICE: str = "cpu"
     SCORE_THRESHOLD: float = 0.0
     MAX_OUTPUT_TOKENS: int = 1024
+    MAX_CONTEXT_CHARS: int = 12000
+    LLM_TIMEOUT_SECONDS: float = 60.0
+    LLM_MAX_RETRIES: int = 2
     MAX_QUERY_LENGTH: int = 500
     MAX_SESSION_QUERIES: int = 25
     RATE_LIMIT_SECONDS: float = 2.5
@@ -94,6 +97,9 @@ class Settings:
         self.DEVICE = os.getenv("DEVICE", self.DEVICE).strip()
         self.SCORE_THRESHOLD = float(os.getenv("SCORE_THRESHOLD", self.SCORE_THRESHOLD))
         self.MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", self.MAX_OUTPUT_TOKENS))
+        self.MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", self.MAX_CONTEXT_CHARS))
+        self.LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", self.LLM_TIMEOUT_SECONDS))
+        self.LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", self.LLM_MAX_RETRIES))
         self.MAX_QUERY_LENGTH = int(os.getenv("MAX_QUERY_LENGTH", self.MAX_QUERY_LENGTH))
         self.MAX_SESSION_QUERIES = int(os.getenv("MAX_SESSION_QUERIES", self.MAX_SESSION_QUERIES))
         self.RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", self.RATE_LIMIT_SECONDS))
@@ -124,6 +130,12 @@ class Settings:
             raise ValueError("TEMPERATURE must be between 0.0 and 2.0.")
         if self.MAX_OUTPUT_TOKENS <= 0:
             raise ValueError("MAX_OUTPUT_TOKENS must be greater than zero.")
+        if self.MAX_CONTEXT_CHARS <= 0:
+            raise ValueError("MAX_CONTEXT_CHARS must be greater than zero.")
+        if self.LLM_TIMEOUT_SECONDS <= 0:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be greater than zero.")
+        if self.LLM_MAX_RETRIES < 0:
+            raise ValueError("LLM_MAX_RETRIES cannot be negative.")
         if self.MAX_QUERY_LENGTH <= 0:
             raise ValueError("MAX_QUERY_LENGTH must be greater than zero.")
         if self.MAX_SESSION_QUERIES <= 0:

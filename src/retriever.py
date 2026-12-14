@@ -4,6 +4,7 @@ import hashlib
 import logging
 import re
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -165,7 +166,8 @@ class BM25RetrieverAdapter(BaseRetriever):
         lower = (text or "").lower()
         base_tokens = re.findall(r"\w+", lower)
         compound_tokens = re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)+%?", lower)
-        return compound_tokens + base_tokens
+        metric_tokens = re.findall(r"(?:[$€£¥]\d+(?:[.,]\d+)?[kmb]?|\d+(?:\.\d+)?%)", lower)
+        return metric_tokens + compound_tokens + base_tokens
 
     def _get_relevant_documents(
         self, query: str, *, run_manager: CallbackManagerForRetrieverRun | None = None
@@ -203,6 +205,7 @@ class HybridRetrieverBuilder:
     """Builds a hybrid retriever with FlashRank reranking and isolated collections."""
 
     _embeddings_cache: HuggingFaceEmbeddings | None = None
+    _embeddings_lock = threading.Lock()
 
     def __init__(self, documents: list[Document], collection_name: str | None = None):
         if not documents:
@@ -227,13 +230,15 @@ class HybridRetrieverBuilder:
     @classmethod
     def _get_or_create_embeddings(cls) -> HuggingFaceEmbeddings:
         if cls._embeddings_cache is None:
-            from langchain_huggingface import HuggingFaceEmbeddings
+            with cls._embeddings_lock:
+                if cls._embeddings_cache is None:
+                    from langchain_huggingface import HuggingFaceEmbeddings
 
-            cls._embeddings_cache = HuggingFaceEmbeddings(
-                model_name=settings.EMBEDDING_MODEL,
-                model_kwargs={"device": settings.DEVICE},
-                encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
-            )
+                    cls._embeddings_cache = HuggingFaceEmbeddings(
+                        model_name=settings.EMBEDDING_MODEL,
+                        model_kwargs={"device": settings.DEVICE},
+                        encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
+                    )
         return cls._embeddings_cache
 
     def _build_dense_retriever(self):

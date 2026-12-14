@@ -324,3 +324,69 @@ def test_delete_document_evicts_persisted_entry_after_restart(tmp_path, monkeypa
     assert res.status_code == 200
     assert res.json()["evicted"] is True
     assert client.delete("/documents/persisted_doc_1").status_code == 404
+
+
+def test_request_id_header_and_citation_verification_in_query():
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_cit_check"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    mock_pipe.last_retrieval_meta = {"dense_weight": 0.3, "sparse_weight": 0.7}
+    mock_pipe.generate_answer = MagicMock(
+        return_value={
+            "answer": "Net income was $3.1M [Page 1].",
+            "sources": [{"file": "financial_report.pdf", "page": 1, "score": 0.91, "text": "Net income: $3.1M"}],
+            "retrieved_chunks": [],
+            "query": "Net income?",
+        }
+    )
+    _PIPELINE_REGISTRY["doc_cit_check"] = mock_pipe
+
+    resp = client.post(
+        "/query",
+        headers={"X-Request-ID": "trace-abc-1234"},
+        json={"question": "Net income?", "doc_id": "doc_cit_check", "chat_history": []},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["X-Request-ID"] == "trace-abc-1234"
+    data = resp.json()
+    assert data["retrieval_meta"]["dense_weight"] == 0.3
+    assert data["citation_verification"]["status"] == "verified"
+    assert data["citation_verification"]["cited_pages"] == [1]
+
+
+def test_get_document_create_workspace_and_clear_cache(monkeypatch):
+    import src.api as api_mod
+    from src.config import settings
+
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "ws_test_1"
+    mock_pipe.document_path = "data/a.pdf"
+    mock_pipe.document_paths = ["data/a.pdf", "data/b.md"]
+    mock_pipe.metrics = {"document_pages": 3, "chunks_created": 7}
+
+    monkeypatch.setattr(api_mod, "get_safe_data_path", lambda p: f"data/{p}")
+    monkeypatch.setattr(api_mod, "RAGPipeline", MagicMock(return_value=mock_pipe))
+    monkeypatch.setattr(api_mod, "_persist_registry_entry", lambda *args, **kwargs: None)
+
+    ws_resp = client.post("/documents/workspace", json={"document_paths": ["a.pdf", "b.md"]})
+    assert ws_resp.status_code == 200
+    ws_data = ws_resp.json()
+    assert ws_data["doc_id"] == "ws_test_1"
+    assert ws_data["files"] == ["a.pdf", "b.md"]
+
+    doc_resp = client.get("/documents/ws_test_1")
+    assert doc_resp.status_code == 200
+    assert doc_resp.json()["chunks"] == 7
+
+    assert client.get("/documents/missing_id").status_code == 404
+
+    RAGPipeline._shared_cache.set("ws_test_1", "revenue?", {"answer": "12.5M", "sources": []})
+    monkeypatch.setattr(settings, "API_AUTH_TOKEN", "admin-token-99")
+    assert client.post("/cache/clear").status_code == 401
+    clr = client.post("/cache/clear", headers={"Authorization": "Bearer admin-token-99"})
+    assert clr.status_code == 200
+    assert clr.json()["cleared"] is True
+    assert clr.json()["entries_cleared"] >= 1

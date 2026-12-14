@@ -1,3 +1,15 @@
+x-common-env: &common-env
+  LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+  LLM_BASE_URL: ${LLM_BASE_URL:-}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-}
+  GROQ_API_KEY: ${GROQ_API_KEY:-}
+  GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+  CHROMA_DB_DIR: /app/chroma_db
+  API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+  CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-*}
+  API_RATE_LIMIT_RPM: ${API_RATE_LIMIT_RPM:-60}
+
 services:
   ui:
     build: .
@@ -5,13 +17,18 @@ services:
     restart: unless-stopped
     ports:
       - "8501:8501"
-    environment:
-      - GROQ_API_KEY=${GROQ_API_KEY}
-      - GROQ_MODEL=${GROQ_MODEL:-llama-3.1-8b-instant}
-      - CHROMA_DB_DIR=/app/chroma_db
+    environment: *common-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
       - ./chroma_db:/app/chroma_db
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
 
   api:
@@ -20,12 +37,17 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
-    environment:
-      - GROQ_API_KEY=${GROQ_API_KEY}
-      - GROQ_MODEL=${GROQ_MODEL:-llama-3.1-8b-instant}
-      - CHROMA_DB_DIR=/app/chroma_db
+    environment: *common-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
       - ./chroma_db:/app/chroma_db
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
 

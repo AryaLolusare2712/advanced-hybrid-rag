@@ -414,3 +414,87 @@ def test_settings_active_model_and_provider_readiness(monkeypatch):
     s_compat = Settings(LLM_PROVIDER="openai_compatible", LLM_BASE_URL="http://localhost:8001/v1", LLM_MODEL="qwen2.5")
     assert s_compat.active_model_name == "qwen2.5"
     assert s_compat.is_provider_configured() is True
+
+
+def test_openai_compatible_chat_model_retries_transient_errors(monkeypatch):
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from src.pipeline import OpenAICompatibleChatModel
+
+    calls = {"post": 0}
+    req = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("upstream busy", request=req, response=self)
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            calls["post"] += 1
+            if calls["post"] == 1:
+                return _FakeResp(503, {})
+            return _FakeResp(200, {"choices": [{"message": {"content": "Recovered answer [Page 1]."}}]})
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    model = OpenAICompatibleChatModel(
+        model_name="llama3.2",
+        base_url="http://localhost:11434/v1",
+        max_retries=2,
+        retry_backoff_seconds=0.0,
+    )
+    out = model.invoke([HumanMessage(content="Revenue?")])
+    assert calls["post"] == 2
+    assert "Recovered answer" in out.content
+
+
+def test_format_docs_respects_max_context_chars(monkeypatch):
+    from langchain_core.documents import Document
+
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "MAX_CONTEXT_CHARS", 500)
+    monkeypatch.setattr(settings, "ENABLE_PARENT_CONTEXT", False)
+    pipe = object.__new__(RAGPipeline)
+    docs = [
+        Document(page_content="A" * 350, metadata={"page_number": 1, "source_file": "doc.pdf"}),
+        Document(page_content="B" * 350, metadata={"page_number": 2, "source_file": "doc.pdf"}),
+    ]
+    formatted = pipe._format_docs(docs)
+    assert "A" * 350 in formatted
+    assert "B" * 350 not in formatted
+
+
+def test_bm25_preserves_currency_and_percent_metrics():
+    from langchain_core.documents import Document
+
+    from src.retriever import BM25RetrieverAdapter
+
+    docs = [
+        Document(page_content="Operating expenses yielded an EBITDA margin of 28.5% on $12.5M revenue."),
+        Document(page_content="Cash reserves rose in Q4 without margin disclosure."),
+    ]
+    bm25 = BM25RetrieverAdapter(docs, k=1)
+    tokens = bm25._tokenize("EBITDA $12.5M 28.5%")
+    assert "$12.5m" in tokens
+    assert "28.5%" in tokens
+    hits = bm25.invoke("$12.5M")
+    assert len(hits) == 1
+    assert "$12.5M" in hits[0].page_content

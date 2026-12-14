@@ -2,11 +2,13 @@ import hmac
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
+import uuid
 from collections import defaultdict
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import settings
-from src.pipeline import RAGPipeline
+from src.pipeline import RAGPipeline, verify_answer_citations
 from src.security import SUPPORTED_UPLOAD_EXTENSIONS, check_prompt_security, sanitize_upload_filename
 
 logger = logging.getLogger(__name__)
@@ -52,9 +54,11 @@ app.add_middleware(
 
 # In-memory pipeline registry: doc_id -> RAGPipeline
 _PIPELINE_REGISTRY: dict[str, RAGPipeline] = {}
+_PIPELINE_LOCK = threading.RLock()
 DATA_DIR = os.path.normpath(os.path.abspath("data"))
 _REGISTRY_FILE = os.path.join(DATA_DIR, ".registry.json")
 _REGISTRY_LOCK = threading.Lock()
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{4,64}$")
 
 
 def _is_within_data_dir(candidate_path: str) -> bool:
@@ -121,7 +125,8 @@ def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
         if not saved_paths or not all(os.path.isfile(p) for p in saved_paths):
             return None
         restored = RAGPipeline(saved_paths[0] if len(saved_paths) == 1 else saved_paths)
-        _PIPELINE_REGISTRY[restored.doc_id] = restored
+        with _PIPELINE_LOCK:
+            _PIPELINE_REGISTRY[restored.doc_id] = restored
         return restored
     except Exception as exc:
         logger.debug("Failed to rehydrate persisted pipeline %s: %s", doc_id, exc)
@@ -144,11 +149,14 @@ _API_METRICS = {
 
 @app.middleware("http")
 async def request_timing_middleware(request: Request, call_next):
+    incoming_rid = (request.headers.get("x-request-id") or "").strip()
+    request_id = incoming_rid if _REQUEST_ID_RE.match(incoming_rid) else uuid.uuid4().hex[:16]
     start = time.perf_counter()
     with _METRICS_LOCK:
         _API_METRICS["total_requests"] += 1
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start) * 1000
+    response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
     return response
 
@@ -184,6 +192,11 @@ def enforce_rate_limit(request: Request) -> None:
     now = time.monotonic()
     cutoff = now - 60.0
     with _RATE_LOCK:
+        if len(_REQUEST_WINDOWS) > 512:
+            stale_ips = [ip for ip, stamps in _REQUEST_WINDOWS.items() if not any(ts > cutoff for ts in stamps)]
+            for ip in stale_ips:
+                _REQUEST_WINDOWS.pop(ip, None)
+
         recent = [ts for ts in _REQUEST_WINDOWS[client_ip] if ts > cutoff]
         if len(recent) >= rpm_limit:
             _REQUEST_WINDOWS[client_ip] = recent
@@ -265,6 +278,22 @@ class QueryResponse(BaseModel):
     sources: list[SourceItem]
     doc_id: str
     cached: bool = False
+    retrieval_meta: dict[str, Any] = Field(default_factory=dict)
+    citation_verification: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkspaceRequest(BaseModel):
+    document_paths: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=25,
+        description="List of supported document filenames in data/ to index as one workspace",
+    )
+
+
+class CacheClearResponse(BaseModel):
+    cleared: bool
+    entries_cleared: int
 
 
 class DocumentInfo(BaseModel):
@@ -287,8 +316,10 @@ def _get_or_create_pipeline(
     doc_path: str | None,
     doc_paths: list[str] | None = None,
 ) -> RAGPipeline:
-    if doc_id and doc_id in _PIPELINE_REGISTRY:
-        return _PIPELINE_REGISTRY[doc_id]
+    if doc_id:
+        with _PIPELINE_LOCK:
+            if doc_id in _PIPELINE_REGISTRY:
+                return _PIPELINE_REGISTRY[doc_id]
 
     if doc_id and not doc_path and not doc_paths:
         restored = _restore_persisted_pipeline(doc_id)
@@ -298,7 +329,8 @@ def _get_or_create_pipeline(
     if doc_paths:
         safe_targets = [get_safe_data_path(p) for p in doc_paths]
         pipeline = RAGPipeline(safe_targets)
-        _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        with _PIPELINE_LOCK:
+            _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
         _persist_registry_entry(pipeline.doc_id, safe_targets)
         return pipeline
 
@@ -310,20 +342,23 @@ def _get_or_create_pipeline(
 
     safe_target_path = get_safe_data_path(doc_path)
     pipeline = RAGPipeline(safe_target_path)
-    _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+    with _PIPELINE_LOCK:
+        _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
     _persist_registry_entry(pipeline.doc_id, [safe_target_path])
     return pipeline
 
 
 @app.get("/health")
 def healthcheck():
+    with _PIPELINE_LOCK:
+        loaded_count = len(_PIPELINE_REGISTRY)
     return {
         "status": "ok",
         "provider": settings.LLM_PROVIDER,
         "model": settings.active_model_name,
         "embedding_model": settings.EMBEDDING_MODEL,
         "chroma_dir": settings.CHROMA_DB_DIR,
-        "loaded_documents": len(_PIPELINE_REGISTRY),
+        "loaded_documents": loaded_count,
         "supported_formats": sorted(SUPPORTED_EXTENSIONS),
         "adaptive_retrieval": settings.ENABLE_ADAPTIVE_RETRIEVAL,
         "query_cache": settings.ENABLE_QUERY_CACHE,
@@ -333,6 +368,8 @@ def healthcheck():
 
 @app.get("/metrics", dependencies=[Depends(verify_api_auth)])
 def get_metrics():
+    with _PIPELINE_LOCK:
+        loaded_count = len(_PIPELINE_REGISTRY)
     with _METRICS_LOCK:
         total_q = _API_METRICS["total_queries"]
         avg_ms = round(_API_METRICS["query_latency_sum_ms"] / total_q, 2) if total_q else 0.0
@@ -343,7 +380,7 @@ def get_metrics():
             "cache_hit_rate": round(_API_METRICS["cache_hits"] / total_q, 4) if total_q else 0.0,
             "total_uploads": _API_METRICS["total_uploads"],
             "avg_query_latency_ms": avg_ms,
-            "loaded_documents": len(_PIPELINE_REGISTRY),
+            "loaded_documents": loaded_count,
             "cache_stats": RAGPipeline._shared_cache.stats(),
         }
     return snapshot
@@ -365,7 +402,52 @@ def _build_document_info(doc_id: str, pipe: RAGPipeline) -> DocumentInfo:
 
 @app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(verify_api_auth)])
 def list_documents():
-    return [_build_document_info(doc_id, pipe) for doc_id, pipe in _PIPELINE_REGISTRY.items()]
+    with _PIPELINE_LOCK:
+        items = list(_PIPELINE_REGISTRY.items())
+    return [_build_document_info(doc_id, pipe) for doc_id, pipe in items]
+
+
+@app.get("/documents/{doc_id}", response_model=DocumentInfo, dependencies=[Depends(verify_api_auth)])
+def get_document(doc_id: str):
+    with _PIPELINE_LOCK:
+        pipe = _PIPELINE_REGISTRY.get(doc_id)
+    if pipe is None:
+        pipe = _restore_persisted_pipeline(doc_id)
+    if pipe is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document '{doc_id}' not found in pipeline registry.",
+        )
+    return _build_document_info(doc_id, pipe)
+
+
+@app.post(
+    "/documents/workspace",
+    response_model=DocumentInfo,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
+def create_workspace(req: WorkspaceRequest):
+    safe_targets = [get_safe_data_path(p) for p in req.document_paths]
+    try:
+        pipeline = RAGPipeline(safe_targets[0] if len(safe_targets) == 1 else safe_targets)
+    except Exception as exc:
+        logger.exception("Failed to build workspace pipeline")
+        raise HTTPException(
+            status_code=500,
+            detail=_public_api_error_message(exc, "Failed to initialize document workspace."),
+        )
+    with _PIPELINE_LOCK:
+        _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+    _persist_registry_entry(pipeline.doc_id, safe_targets)
+    return _build_document_info(pipeline.doc_id, pipeline)
+
+
+@app.post("/cache/clear", response_model=CacheClearResponse, dependencies=[Depends(verify_api_auth)])
+def clear_query_cache():
+    before_stats = RAGPipeline._shared_cache.stats()
+    entries = int(before_stats.get("size", 0))
+    RAGPipeline._shared_cache.clear()
+    return CacheClearResponse(cleared=True, entries_cleared=entries)
 
 
 @app.delete(
@@ -374,7 +456,8 @@ def list_documents():
     dependencies=[Depends(verify_api_auth)],
 )
 def delete_document(doc_id: str):
-    in_memory = _PIPELINE_REGISTRY.pop(doc_id, None) is not None
+    with _PIPELINE_LOCK:
+        in_memory = _PIPELINE_REGISTRY.pop(doc_id, None) is not None
     on_disk = _remove_persisted_registry_entry(doc_id)
     if not in_memory and not on_disk:
         raise HTTPException(
@@ -429,7 +512,8 @@ async def upload_document(file: UploadFile = File(...)):
 
     try:
         pipeline = RAGPipeline(destination_path)
-        _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        with _PIPELINE_LOCK:
+            _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
         _persist_registry_entry(pipeline.doc_id, [destination_path])
         with _METRICS_LOCK:
             _API_METRICS["total_uploads"] += 1
@@ -483,12 +567,15 @@ def query_document(req: QueryRequest):
         for s in res["sources"]
     ]
 
+    citation_verification = verify_answer_citations(res["answer"], res["sources"])
     return QueryResponse(
         question=req.question,
         answer=res["answer"],
         sources=sources,
         doc_id=pipeline.doc_id,
         cached=is_cached,
+        retrieval_meta=dict(getattr(pipeline, "last_retrieval_meta", {}) or {}),
+        citation_verification=citation_verification,
     )
 
 
@@ -519,7 +606,8 @@ def stream_document_query(req: QueryRequest):
             ]
             elapsed_ms = (time.perf_counter() - start) * 1000
             _record_query_metric(elapsed_ms, cached=True)
-            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': True, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
+            cit_verify = verify_answer_citations(answer_text, sources_payload)
+            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': True, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {}), 'citation_verification': cit_verify})}\n\n"
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(cached_event_generator(), media_type="text/event-stream")
@@ -568,7 +656,8 @@ def stream_document_query(req: QueryRequest):
 
             elapsed_ms = (time.perf_counter() - start) * 1000
             _record_query_metric(elapsed_ms, cached=False)
-            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': False, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
+            cit_verify = verify_answer_citations(full_answer, sources_payload)
+            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': False, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {}), 'citation_verification': cit_verify})}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as exc:
             logger.exception("Streaming generation failed")

@@ -6,7 +6,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Generator, Iterator, Sequence
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 from typing import Any
 
 os.environ["OMP_NUM_THREADS"] = "2"
@@ -199,6 +199,8 @@ class OpenAICompatibleChatModel(BaseChatModel):
     temperature: float = 0.1
     max_tokens: int = 1024
     timeout_seconds: float = 60.0
+    max_retries: int = 2
+    retry_backoff_seconds: float = 0.4
 
     @property
     def _llm_type(self) -> str:
@@ -221,6 +223,14 @@ class OpenAICompatibleChatModel(BaseChatModel):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
+    @staticmethod
+    def _is_retryable(exc: Exception) -> bool:
+        if isinstance(exc, httpx.TransportError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in {429, 500, 502, 503, 504}
+        return False
+
     def _generate(
         self,
         messages: list[BaseMessage],
@@ -232,12 +242,22 @@ class OpenAICompatibleChatModel(BaseChatModel):
         payload = self._to_payload(messages, stream=False)
         if stop:
             payload["stop"] = stop
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            resp = client.post(url, json=payload, headers=self._headers())
-            resp.raise_for_status()
-            data = resp.json()
-        text = data["choices"][0]["message"]["content"]
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+        attempts = max(1, int(self.max_retries) + 1)
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                with httpx.Client(timeout=self.timeout_seconds) as client:
+                    resp = client.post(url, json=payload, headers=self._headers())
+                    resp.raise_for_status()
+                    data = resp.json()
+                text = data["choices"][0]["message"]["content"]
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts or not self._is_retryable(exc):
+                    raise
+                sleep(self.retry_backoff_seconds * (2**attempt))
+        raise last_exc  # pragma: no cover
 
     def _stream(
         self,
@@ -250,19 +270,29 @@ class OpenAICompatibleChatModel(BaseChatModel):
         payload = self._to_payload(messages, stream=True)
         if stop:
             payload["stop"] = stop
-        with httpx.Client(timeout=self.timeout_seconds) as client:
-            with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines():
-                    if not line or not line.startswith("data: "):
-                        continue
-                    raw = line[6:].strip()
-                    if raw == "[DONE]":
-                        break
-                    chunk_json = json.loads(raw)
-                    delta = chunk_json["choices"][0].get("delta", {}).get("content", "")
-                    if delta:
-                        yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+        attempts = max(1, int(self.max_retries) + 1)
+        for attempt in range(attempts):
+            emitted_any = False
+            try:
+                with httpx.Client(timeout=self.timeout_seconds) as client:
+                    with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
+                        resp.raise_for_status()
+                        for line in resp.iter_lines():
+                            if not line or not line.startswith("data: "):
+                                continue
+                            raw = line[6:].strip()
+                            if raw == "[DONE]":
+                                break
+                            chunk_json = json.loads(raw)
+                            delta = chunk_json["choices"][0].get("delta", {}).get("content", "")
+                            if delta:
+                                emitted_any = True
+                                yield ChatGenerationChunk(message=AIMessageChunk(content=delta))
+                return
+            except Exception as exc:
+                if emitted_any or attempt + 1 >= attempts or not self._is_retryable(exc):
+                    raise
+                sleep(self.retry_backoff_seconds * (2**attempt))
 
 
 class RAGPipeline:
@@ -325,6 +355,8 @@ class RAGPipeline:
                 api_key=api_key,
                 temperature=settings.TEMPERATURE,
                 max_tokens=target_tokens,
+                timeout_seconds=settings.LLM_TIMEOUT_SECONDS,
+                max_retries=settings.LLM_MAX_RETRIES,
             )
 
         return ChatGroq(
@@ -332,6 +364,8 @@ class RAGPipeline:
             model_name=settings.GROQ_MODEL,
             temperature=settings.TEMPERATURE,
             max_tokens=target_tokens,
+            timeout=settings.LLM_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
             streaming=True,
         )
 
@@ -375,7 +409,10 @@ class RAGPipeline:
     def _format_docs(self, docs: list[Any]) -> str:
         formatted = []
         include_neighbors = bool(getattr(settings, "ENABLE_PARENT_CONTEXT", True))
-        for document in docs:
+        max_context_chars = max(500, int(getattr(settings, "MAX_CONTEXT_CHARS", 12000) or 12000))
+        running_chars = 0
+
+        for idx, document in enumerate(docs):
             meta = getattr(document, "metadata", {}) or {}
             page = meta.get("page_number", "Unknown")
             source_file = meta.get("source_file", "Document")
@@ -388,7 +425,10 @@ class RAGPipeline:
                     block += f"\n[Preceding Context]: {prev_ctx}"
                 if next_ctx:
                     block += f"\n[Following Context]: {next_ctx}"
+            if idx > 0 and running_chars + len(block) + 2 > max_context_chars:
+                break
             formatted.append(block)
+            running_chars += len(block) + 2
         return "\n\n".join(formatted)
 
     def condense_query(self, user_query: str, chat_history: list[dict] | None = None) -> str:
