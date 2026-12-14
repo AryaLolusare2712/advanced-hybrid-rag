@@ -209,17 +209,18 @@ class HybridRetrieverBuilder:
             raise ValueError("At least one document is required to build the retriever.")
         self.documents = documents
 
-        # Isolate Chroma collection across single or multi-document workspaces
+        # Isolate Chroma collection across workspaces and embedding model dimensions
         unique_doc_ids = sorted({str(d.metadata.get("doc_id")) for d in documents if d.metadata.get("doc_id")})
+        embed_tag = hashlib.sha256(settings.EMBEDDING_MODEL.encode("utf-8")).hexdigest()[:6]
         if collection_name:
             self.collection_name = collection_name
         elif len(unique_doc_ids) == 1:
-            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{unique_doc_ids[0]}"
+            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{unique_doc_ids[0]}_{embed_tag}"
         elif len(unique_doc_ids) > 1:
             combined_hash = hashlib.sha256("|".join(unique_doc_ids).encode("utf-8")).hexdigest()[:16]
-            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_ws_{combined_hash}"
+            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_ws_{combined_hash}_{embed_tag}"
         else:
-            self.collection_name = settings.CHROMA_COLLECTION_NAME
+            self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{embed_tag}"
 
         self.embeddings = self._get_or_create_embeddings()
 
@@ -246,7 +247,9 @@ class HybridRetrieverBuilder:
             collection_name=self.collection_name,
         )
         if vectorstore._collection.count() == 0:
-            vectorstore.add_documents(self.documents)
+            batch_size = 500
+            for start_idx in range(0, len(self.documents), batch_size):
+                vectorstore.add_documents(self.documents[start_idx : start_idx + batch_size])
         return vectorstore.as_retriever(search_kwargs={"k": settings.DENSE_K})
 
     def _build_sparse_retriever(self):

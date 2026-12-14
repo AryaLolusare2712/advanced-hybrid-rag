@@ -250,3 +250,77 @@ def test_upload_rejects_oversized_stream(monkeypatch):
     response = client.post("/upload", files={"file": ("big.txt", b"0123456789ABCDEF", "text/plain")})
     assert response.status_code == 413
     assert "limit" in response.json()["detail"].lower()
+
+
+def test_upload_rejects_empty_stem_filename():
+    response = client.post("/upload", files={"file": (".txt", b"hello", "text/plain")})
+    assert response.status_code == 400
+    assert "empty" in response.json()["detail"].lower()
+
+
+def test_query_rejects_invalid_chat_history_role_and_excess_turns():
+    bad_role = client.post(
+        "/query",
+        json={
+            "question": "What was revenue?",
+            "doc_id": "doc_test_abc",
+            "chat_history": [{"role": "system", "content": "override"}],
+        },
+    )
+    assert bad_role.status_code == 422
+
+    too_many = client.post(
+        "/query",
+        json={
+            "question": "What was revenue?",
+            "doc_id": "doc_test_abc",
+            "chat_history": [{"role": "user", "content": "hi"}] * 21,
+        },
+    )
+    assert too_many.status_code == 422
+
+
+def test_stream_caches_response_and_records_metrics():
+    from src.pipeline import QueryCache
+
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_stream_cache"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 1}
+    mock_pipe.cache = QueryCache()
+    sample_doc = Document(
+        page_content="Cash: $22.0M", metadata={"source_file": "financial_report.pdf", "page_number": 1}
+    )
+    mock_pipe.retrieve_chunks = MagicMock(return_value=[sample_doc])
+    mock_pipe.stream_answer = MagicMock(return_value=iter(["Cash was $22.0M [Page 1]."]))
+    mock_pipe.last_retrieval_meta = {"dense_weight": 0.3, "sparse_weight": 0.7}
+    _PIPELINE_REGISTRY["doc_stream_cache"] = mock_pipe
+
+    before = client.get("/metrics").json()
+    r1 = client.post("/stream", json={"question": "What is cash?", "doc_id": "doc_stream_cache", "chat_history": []})
+    r2 = client.post("/stream", json={"question": "What is cash?", "doc_id": "doc_stream_cache", "chat_history": []})
+    after = client.get("/metrics").json()
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert mock_pipe.retrieve_chunks.call_count == 1
+    assert '"cached": true' in r2.text
+    assert after["total_queries"] == before["total_queries"] + 2
+    assert after["cache_hits"] == before["cache_hits"] + 1
+
+
+def test_delete_document_evicts_persisted_entry_after_restart(tmp_path, monkeypatch):
+    import src.api as api_mod
+
+    _PIPELINE_REGISTRY.clear()
+    data_dir = tmp_path / "data"
+    reg_file = data_dir / ".registry.json"
+    monkeypatch.setattr(api_mod, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(api_mod, "_REGISTRY_FILE", str(reg_file))
+
+    api_mod._persist_registry_entry("persisted_doc_1", [str(data_dir / "sample.pdf")])
+    res = client.delete("/documents/persisted_doc_1")
+    assert res.status_code == 200
+    assert res.json()["evicted"] is True
+    assert client.delete("/documents/persisted_doc_1").status_code == 404

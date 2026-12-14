@@ -2,11 +2,11 @@ import hmac
 import json
 import logging
 import os
-import re
+import tempfile
 import threading
 import time
 from collections import defaultdict
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.config import settings
 from src.pipeline import RAGPipeline
-from src.security import check_prompt_security
+from src.security import SUPPORTED_UPLOAD_EXTENSIONS, check_prompt_security, sanitize_upload_filename
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def _public_api_error_message(exc: Exception, fallback: str) -> str:
     return fallback
 
 
-SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".csv", ".tsv", ".docx", ".xlsx"}
+SUPPORTED_EXTENSIONS = SUPPORTED_UPLOAD_EXTENSIONS
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming read chunk size
 
@@ -54,90 +54,70 @@ app.add_middleware(
 _PIPELINE_REGISTRY: dict[str, RAGPipeline] = {}
 DATA_DIR = os.path.normpath(os.path.abspath("data"))
 _REGISTRY_FILE = os.path.join(DATA_DIR, ".registry.json")
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _is_within_data_dir(candidate_path: str) -> bool:
+    """Checks containment inside DATA_DIR using os.path.commonpath to prevent prefix bypasses."""
+    abs_data = os.path.abspath(DATA_DIR)
+    abs_target = os.path.abspath(candidate_path)
+    try:
+        return os.path.commonpath([abs_data, abs_target]) == abs_data
+    except ValueError:
+        return False
+
+
+def _read_registry_unlocked() -> dict[str, list[str]]:
+    if not os.path.isfile(_REGISTRY_FILE):
+        return {}
+    with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else {}
+
+
+def _write_registry_atomic_unlocked(payload: dict[str, list[str]]) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".registry_", suffix=".tmp", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, _REGISTRY_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 def _persist_registry_entry(doc_id: str, paths: list[str]) -> None:
-    """Persists indexed workspace paths so doc_id lookups survive API restarts."""
+    """Persists indexed workspace paths atomically so doc_id lookups survive API restarts."""
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        payload: dict[str, list[str]] = {}
-        if os.path.isfile(_REGISTRY_FILE):
-            with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        payload[doc_id] = paths
-        with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+        with _REGISTRY_LOCK:
+            payload = _read_registry_unlocked()
+            payload[doc_id] = paths
+            _write_registry_atomic_unlocked(payload)
     except Exception as exc:
         logger.debug("Skipping registry persistence write: %s", exc)
 
 
-def _remove_persisted_registry_entry(doc_id: str) -> None:
+def _remove_persisted_registry_entry(doc_id: str) -> bool:
+    """Removes a persisted workspace entry if present; returns True when removed."""
     try:
-        if not os.path.isfile(_REGISTRY_FILE):
-            return
-        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        if doc_id in payload:
-            payload.pop(doc_id, None)
-            with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+        with _REGISTRY_LOCK:
+            payload = _read_registry_unlocked()
+            if doc_id in payload:
+                payload.pop(doc_id, None)
+                _write_registry_atomic_unlocked(payload)
+                return True
     except Exception as exc:
         logger.debug("Skipping registry persistence delete: %s", exc)
+    return False
 
 
 def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
     try:
-        if not os.path.isfile(_REGISTRY_FILE):
-            return None
-        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        saved_paths = payload.get(doc_id)
-        if not saved_paths or not all(os.path.isfile(p) for p in saved_paths):
-            return None
-        restored = RAGPipeline(saved_paths[0] if len(saved_paths) == 1 else saved_paths)
-        _PIPELINE_REGISTRY[restored.doc_id] = restored
-        return restored
-    except Exception as exc:
-        logger.debug("Failed to rehydrate persisted pipeline %s: %s", doc_id, exc)
-        return None
-
-
-def _persist_registry_entry(doc_id: str, paths: list[str]) -> None:
-    """Persists indexed workspace paths so doc_id lookups survive API restarts."""
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        payload: dict[str, list[str]] = {}
-        if os.path.isfile(_REGISTRY_FILE):
-            with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        payload[doc_id] = paths
-        with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-    except Exception as exc:
-        logger.debug("Skipping registry persistence write: %s", exc)
-
-
-def _remove_persisted_registry_entry(doc_id: str) -> None:
-    try:
-        if not os.path.isfile(_REGISTRY_FILE):
-            return
-        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        if doc_id in payload:
-            payload.pop(doc_id, None)
-            with open(_REGISTRY_FILE, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-    except Exception as exc:
-        logger.debug("Skipping registry persistence delete: %s", exc)
-
-
-def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
-    try:
-        if not os.path.isfile(_REGISTRY_FILE):
-            return None
-        with open(_REGISTRY_FILE, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        saved_paths = payload.get(doc_id)
+        with _REGISTRY_LOCK:
+            payload = _read_registry_unlocked()
+            saved_paths = payload.get(doc_id)
         if not saved_paths or not all(os.path.isfile(p) for p in saved_paths):
             return None
         restored = RAGPipeline(saved_paths[0] if len(saved_paths) == 1 else saved_paths)
@@ -233,7 +213,7 @@ def get_safe_data_path(user_input_path: str) -> str:
         for existing_file in os.listdir(DATA_DIR):
             if existing_file == clean_name:
                 verified_path = os.path.normpath(os.path.join(DATA_DIR, existing_file))
-                if verified_path.startswith(DATA_DIR):
+                if _is_within_data_dir(verified_path):
                     return verified_path
 
     raise HTTPException(
@@ -243,8 +223,8 @@ def get_safe_data_path(user_input_path: str) -> str:
 
 
 class Message(BaseModel):
-    role: str = Field(..., description="Role: 'user' or 'assistant'")
-    content: str = Field(..., description="Message text")
+    role: Literal["user", "assistant"] = Field(..., description="Role: 'user' or 'assistant'")
+    content: str = Field(..., min_length=1, max_length=4000, description="Message text")
 
 
 class QueryRequest(BaseModel):
@@ -254,7 +234,11 @@ class QueryRequest(BaseModel):
     document_paths: list[str] | None = Field(
         None, description="Optional list of filenames inside data/ for multi-doc Q&A"
     )
-    chat_history: list[Message] = Field(default_factory=list, description="Prior conversation turns")
+    chat_history: list[Message] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Prior conversation turns (capped at 20 turns)",
+    )
 
     @field_validator("question")
     @classmethod
@@ -286,6 +270,7 @@ class QueryResponse(BaseModel):
 class DocumentInfo(BaseModel):
     doc_id: str
     filename: str
+    files: list[str] = Field(default_factory=list)
     path: str
     pages: int
     chunks: int
@@ -334,7 +319,8 @@ def _get_or_create_pipeline(
 def healthcheck():
     return {
         "status": "ok",
-        "model": settings.GROQ_MODEL,
+        "provider": settings.LLM_PROVIDER,
+        "model": settings.active_model_name,
         "embedding_model": settings.EMBEDDING_MODEL,
         "chroma_dir": settings.CHROMA_DB_DIR,
         "loaded_documents": len(_PIPELINE_REGISTRY),
@@ -363,20 +349,23 @@ def get_metrics():
     return snapshot
 
 
+def _build_document_info(doc_id: str, pipe: RAGPipeline) -> DocumentInfo:
+    source_paths = list(getattr(pipe, "document_paths", None) or [pipe.document_path])
+    filenames = [os.path.basename(p) for p in source_paths]
+    primary_name = filenames[0] if filenames else os.path.basename(pipe.document_path)
+    return DocumentInfo(
+        doc_id=doc_id,
+        filename=primary_name,
+        files=filenames,
+        path=f"data/{primary_name}",
+        pages=pipe.metrics.get("document_pages", 0),
+        chunks=pipe.metrics.get("chunks_created", 0),
+    )
+
+
 @app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(verify_api_auth)])
 def list_documents():
-    docs = []
-    for doc_id, pipe in _PIPELINE_REGISTRY.items():
-        docs.append(
-            DocumentInfo(
-                doc_id=doc_id,
-                filename=os.path.basename(pipe.document_path),
-                path=pipe.document_path,
-                pages=pipe.metrics.get("document_pages", 0),
-                chunks=pipe.metrics.get("chunks_created", 0),
-            )
-        )
-    return docs
+    return [_build_document_info(doc_id, pipe) for doc_id, pipe in _PIPELINE_REGISTRY.items()]
 
 
 @app.delete(
@@ -385,12 +374,13 @@ def list_documents():
     dependencies=[Depends(verify_api_auth)],
 )
 def delete_document(doc_id: str):
-    if _PIPELINE_REGISTRY.pop(doc_id, None) is None:
+    in_memory = _PIPELINE_REGISTRY.pop(doc_id, None) is not None
+    on_disk = _remove_persisted_registry_entry(doc_id)
+    if not in_memory and not on_disk:
         raise HTTPException(
             status_code=404,
             detail=f"Document '{doc_id}' not found in pipeline registry.",
         )
-    _remove_persisted_registry_entry(doc_id)
     return DocumentEvictionResponse(
         doc_id=doc_id,
         evicted=True,
@@ -405,36 +395,37 @@ def delete_document(doc_id: str):
 )
 async def upload_document(file: UploadFile = File(...)):
     raw_filename = file.filename or "upload.pdf"
-    clean_name = re.sub(r"[^a-zA-Z0-9_\-\. ]", "_", os.path.basename(raw_filename))
-    ext = os.path.splitext(clean_name)[1].lower()
-    if ext not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file format. Allowed formats: .pdf, .txt, .md, .csv, .tsv, .docx, .xlsx.",
-        )
-
-    chunks_buffer: list[bytes] = []
-    total_bytes = 0
-    while True:
-        chunk = await file.read(UPLOAD_CHUNK_BYTES)
-        if not chunk:
-            break
-        total_bytes += len(chunk)
-        if total_bytes > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="File exceeds maximum 50 MB upload limit.")
-        chunks_buffer.append(chunk)
-
-    if total_bytes == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    try:
+        clean_name = sanitize_upload_filename(raw_filename, SUPPORTED_EXTENSIONS)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     os.makedirs(DATA_DIR, exist_ok=True)
     destination_path = os.path.normpath(os.path.join(DATA_DIR, clean_name))
-    if not destination_path.startswith(DATA_DIR):
+    if not _is_within_data_dir(destination_path):
         raise HTTPException(status_code=400, detail="Security error: Invalid target destination.")
 
-    with open(destination_path, "wb") as f:
-        for chunk in chunks_buffer:
-            f.write(chunk)
+    total_bytes = 0
+    fd, temp_upload_path = tempfile.mkstemp(prefix=".upload_", suffix=".tmp", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="File exceeds maximum 50 MB upload limit.")
+                tmp_file.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        os.replace(temp_upload_path, destination_path)
+    except Exception:
+        if os.path.exists(temp_upload_path):
+            os.unlink(temp_upload_path)
+        raise
 
     try:
         pipeline = RAGPipeline(destination_path)
@@ -442,19 +433,21 @@ async def upload_document(file: UploadFile = File(...)):
         _persist_registry_entry(pipeline.doc_id, [destination_path])
         with _METRICS_LOCK:
             _API_METRICS["total_uploads"] += 1
-        return DocumentInfo(
-            doc_id=pipeline.doc_id,
-            filename=clean_name,
-            path=destination_path,
-            pages=pipeline.metrics.get("document_pages", 0),
-            chunks=pipeline.metrics.get("chunks_created", 0),
-        )
+        return _build_document_info(pipeline.doc_id, pipeline)
     except Exception as exc:
         logger.exception("Failed to process uploaded document")
         raise HTTPException(
             status_code=500,
             detail=_public_api_error_message(exc, "Failed to process uploaded document."),
         )
+
+
+def _record_query_metric(elapsed_ms: float, cached: bool) -> None:
+    with _METRICS_LOCK:
+        _API_METRICS["total_queries"] += 1
+        _API_METRICS["query_latency_sum_ms"] += elapsed_ms
+        if cached:
+            _API_METRICS["cache_hits"] += 1
 
 
 @app.post(
@@ -478,11 +471,7 @@ def query_document(req: QueryRequest):
 
     elapsed_ms = (time.perf_counter() - start) * 1000
     is_cached = bool(res.get("cached", False))
-    with _METRICS_LOCK:
-        _API_METRICS["total_queries"] += 1
-        _API_METRICS["query_latency_sum_ms"] += elapsed_ms
-        if is_cached:
-            _API_METRICS["cache_hits"] += 1
+    _record_query_metric(elapsed_ms, is_cached)
 
     sources = [
         SourceItem(
@@ -510,22 +499,76 @@ def query_document(req: QueryRequest):
 def stream_document_query(req: QueryRequest):
     pipeline = _get_or_create_pipeline(req.doc_id, req.document_path, req.document_paths)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
+    start = time.perf_counter()
 
-    retrieved_docs = pipeline.retrieve_chunks(req.question, history_dicts)
+    get_cached = getattr(pipeline, "get_cached_answer", None)
+    cached_res = get_cached(req.question, history_dicts) if callable(get_cached) else None
+    if cached_res is not None:
 
-    def event_generator():
-        try:
-            for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
-                yield f"data: {json.dumps({'token': token})}\n\n"
+        def cached_event_generator():
+            answer_text = str(cached_res.get("answer", ""))
+            if answer_text:
+                yield f"data: {json.dumps({'token': answer_text})}\n\n"
             sources_payload = [
                 {
-                    "file": doc.metadata.get("source_file", "Document"),
-                    "page": int(doc.metadata.get("page_number", 1) or 1),
-                    "score": getattr(doc, "relevance_score", None),
+                    "file": s.get("file", "Document"),
+                    "page": int(s.get("page", 1) or 1),
+                    "score": s.get("score"),
                 }
-                for doc in retrieved_docs
+                for s in cached_res.get("sources", [])
             ]
-            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            _record_query_metric(elapsed_ms, cached=True)
+            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': True, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(cached_event_generator(), media_type="text/event-stream")
+
+    try:
+        retrieved_docs = pipeline.retrieve_chunks(req.question, history_dicts)
+    except Exception as exc:
+        logger.exception("Streaming retrieval failed")
+        raise HTTPException(
+            status_code=502,
+            detail=_public_api_error_message(exc, "Query retrieval failed."),
+        )
+
+    def event_generator():
+        streamed_parts: list[str] = []
+        try:
+            for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
+                streamed_parts.append(token)
+                yield f"data: {json.dumps({'token': token})}\n\n"
+
+            sources_payload = []
+            structured_sources = []
+            for doc in retrieved_docs:
+                file_name = doc.metadata.get("source_file", "Document")
+                page_num = int(doc.metadata.get("page_number", 1) or 1)
+                score = getattr(doc, "relevance_score", None)
+                sources_payload.append({"file": file_name, "page": page_num, "score": score})
+                structured_sources.append(
+                    {"file": file_name, "page": page_num, "score": score, "text": doc.page_content}
+                )
+
+            full_answer = "".join(streamed_parts).strip()
+            store_cached = getattr(pipeline, "store_cached_answer", None)
+            if retrieved_docs and full_answer and callable(store_cached):
+                store_cached(
+                    req.question,
+                    {
+                        "answer": full_answer,
+                        "sources": structured_sources,
+                        "retrieved_chunks": retrieved_docs,
+                        "query": req.question,
+                        "cached": False,
+                    },
+                    history_dicts,
+                )
+
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            _record_query_metric(elapsed_ms, cached=False)
+            yield f"data: {json.dumps({'sources': sources_payload, 'doc_id': pipeline.doc_id, 'cached': False, 'retrieval_meta': getattr(pipeline, 'last_retrieval_meta', {})})}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as exc:
             logger.exception("Streaming generation failed")

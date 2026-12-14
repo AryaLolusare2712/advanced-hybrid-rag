@@ -33,7 +33,13 @@ import streamlit as st
 
 from src.config import settings
 from src.ingest import compute_file_hash
-from src.security import check_prompt_security, sanitize_error_message
+from src.pipeline import verify_answer_citations
+from src.security import (
+    SUPPORTED_UPLOAD_EXTENSIONS,
+    check_prompt_security,
+    sanitize_error_message,
+    sanitize_upload_filename,
+)
 
 st.set_page_config(
     page_title="Hybrid RAG Engine",
@@ -357,6 +363,18 @@ def _render_telemetry_chips(telemetry: dict) -> None:
     sparse_w = telemetry.get("sparse_weight", settings.SPARSE_WEIGHT)
     mode = telemetry.get("mode", "Adaptive")
     sub_q = telemetry.get("sub_queries", 1)
+    cit_status = telemetry.get("citation_status", "")
+    cited_pages = telemetry.get("cited_pages", [])
+
+    if cit_status == "verified" and cited_pages:
+        pages_tag = ", ".join(f"P{p}" for p in cited_pages)
+        cit_html = f'<span class="tel-chip tel-chip-accent">Citations: Verified ({html.escape(pages_tag)})</span>'
+    elif cit_status == "unverified":
+        cit_html = '<span class="tel-chip">Citations: Unverified</span>'
+    elif cit_status == "uncited":
+        cit_html = '<span class="tel-chip">Citations: None</span>'
+    else:
+        cit_html = ""
 
     cache_cls = "tel-chip tel-chip-accent" if "Hit" in cache_label else "tel-chip"
     st.markdown(
@@ -367,6 +385,7 @@ def _render_telemetry_chips(telemetry: dict) -> None:
             <span class="tel-chip">Evidence Chunks: {chunks_count}</span>
             <span class="tel-chip">{html.escape(mode)} ({dense_w:.1f} Dense / {sparse_w:.1f} Sparse)</span>
             <span class="tel-chip">Sub-queries: {sub_q}</span>
+            {cit_html}
         </div>
         """,
         unsafe_allow_html=True,
@@ -398,11 +417,12 @@ def _render_chunk_cards(sources: list[dict]) -> None:
             )
 
 
-# Synchronize active API key
+# Synchronize active API key and provider configuration
 active_key = resolve_api_key()
 if active_key:
     settings.GROQ_API_KEY = active_key
     os.environ["GROQ_API_KEY"] = active_key
+provider_ready = settings.is_provider_configured()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -436,7 +456,7 @@ with st.sidebar:
         min(1.0, remaining_daily / settings.DAILY_GLOBAL_QUERY_LIMIT) if settings.DAILY_GLOBAL_QUERY_LIMIT else 0.0
     )
 
-    if active_key:
+    if provider_ready:
         st.markdown(
             f"""
             <div class="status-card">
@@ -444,7 +464,7 @@ with st.sidebar:
                     <span style="font-size:0.78rem;font-weight:600;color:#CBD5E1;">Inference Engine</span>
                     <span class="status-pill pill-online"><span class="dot dot-online"></span>Connected</span>
                 </div>
-                <p class="meta-line">Model: {html.escape(settings.GROQ_MODEL)}</p>
+                <p class="meta-line">Provider: {html.escape(settings.LLM_PROVIDER.upper())} | {html.escape(settings.active_model_name)}</p>
                 <p class="meta-line">Daily Quota: {remaining_daily}/{settings.DAILY_GLOBAL_QUERY_LIMIT} remaining</p>
             </div>
             """,
@@ -452,14 +472,19 @@ with st.sidebar:
         )
         st.progress(quota_ratio)
     else:
+        missing_hint = (
+            "Configure GROQ_API_KEY in .env or Streamlit Secrets."
+            if settings.LLM_PROVIDER == "groq"
+            else "Configure LLM_BASE_URL in .env for your OpenAI-compatible server."
+        )
         st.markdown(
-            """
+            f"""
             <div class="status-card">
                 <div class="status-row">
                     <span style="font-size:0.78rem;font-weight:600;color:#CBD5E1;">Inference Engine</span>
-                    <span class="status-pill pill-offline"><span class="dot dot-offline"></span>Key Missing</span>
+                    <span class="status-pill pill-offline"><span class="dot dot-offline"></span>Config Missing</span>
                 </div>
-                <p class="meta-line">Configure GROQ_API_KEY in .env or Streamlit Secrets.</p>
+                <p class="meta-line">{html.escape(missing_hint)}</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -494,29 +519,47 @@ with st.sidebar:
     doc_hash = ""
     active_doc_name = ""
 
+    max_ui_upload_bytes = 50 * 1024 * 1024
     if uploaded_files:
         data_dir.mkdir(parents=True, exist_ok=True)
         resolved_paths = []
         names = []
         hashes = []
         for uf in uploaded_files:
-            safe_name = Path(uf.name).name
+            raw_bytes = uf.getbuffer()
+            if len(raw_bytes) == 0:
+                st.error(f"Skipped empty file: {uf.name}")
+                continue
+            if len(raw_bytes) > max_ui_upload_bytes:
+                st.error(f"Skipped oversized file (>50 MB): {uf.name}")
+                continue
+            try:
+                safe_name = sanitize_upload_filename(uf.name, SUPPORTED_UPLOAD_EXTENSIONS)
+            except ValueError as exc:
+                st.error(f"Invalid upload '{uf.name}': {exc}")
+                continue
             target_file = data_dir / safe_name
+            if os.path.commonpath([str(data_dir.resolve()), str(target_file.resolve())]) != str(data_dir.resolve()):
+                st.error(f"Rejected unsafe destination for file: {uf.name}")
+                continue
             with open(target_file, "wb") as f:
-                f.write(uf.getbuffer())
+                f.write(raw_bytes)
             resolved_paths.append(str(target_file))
             names.append(safe_name)
             hashes.append(compute_file_hash(str(target_file)))
-        doc_paths = tuple(resolved_paths)
-        doc_hash = (
-            hashlib.sha256("|".join(sorted(hashes)).encode("utf-8")).hexdigest()[:16] if len(hashes) > 1 else hashes[0]
-        )
-        active_doc_name = (
-            names[0]
-            if len(names) == 1
-            else f"{len(names)} files ({', '.join(names[:2])}{'...' if len(names) > 2 else ''})"
-        )
-        st.session_state["active_doc_name"] = active_doc_name
+        if resolved_paths:
+            doc_paths = tuple(resolved_paths)
+            doc_hash = (
+                hashlib.sha256("|".join(sorted(hashes)).encode("utf-8")).hexdigest()[:16]
+                if len(hashes) > 1
+                else hashes[0]
+            )
+            active_doc_name = (
+                names[0]
+                if len(names) == 1
+                else f"{len(names)} files ({', '.join(names[:2])}{'...' if len(names) > 2 else ''})"
+            )
+            st.session_state["active_doc_name"] = active_doc_name
     elif selected_library_files:
         resolved_paths = []
         hashes = []
@@ -597,6 +640,12 @@ with st.sidebar:
         settings.SCORE_THRESHOLD = score_threshold
         settings.TEMPERATURE = temperature
 
+    ws_key = doc_hash or "default"
+    messages_by_doc = st.session_state.setdefault("messages_by_doc", {})
+    if st.session_state.get("active_ws_key") != ws_key:
+        st.session_state["active_ws_key"] = ws_key
+        st.session_state["messages"] = messages_by_doc.get(ws_key, [])
+
     export_fmt = st.radio("Export Format", options=["Markdown", "JSON"], horizontal=True)
     col_exp, col_clr = st.columns(2)
     with col_exp:
@@ -608,6 +657,24 @@ with st.sidebar:
                 for msg in st.session_state.messages:
                     role = "User" if msg["role"] == "user" else "Assistant"
                     export_payload += f"### {role}\n{msg['content']}\n\n"
+                    tel = msg.get("telemetry")
+                    if isinstance(tel, dict):
+                        export_payload += (
+                            f"- **Telemetry:** Latency {tel.get('latency_s', 0.0):.2f}s | "
+                            f"Cache: {tel.get('cache', 'Miss')} | "
+                            f"Chunks: {tel.get('chunks', 0)} | "
+                            f"Citations: {tel.get('citation_status', 'N/A')}\n"
+                        )
+                    srcs = msg.get("sources") or []
+                    if srcs:
+                        export_payload += "- **Retrieved Evidence:**\n"
+                        for s_idx, src in enumerate(srcs, 1):
+                            excerpt = str(src.get("text", "")).replace("\n", " ")[:240]
+                            export_payload += (
+                                f"  - Chunk #{s_idx} (`{src.get('file', 'Document')}`, "
+                                f"Page {src.get('page', 'N/A')}, Score {src.get('score', 'N/A')}): {excerpt}\n"
+                            )
+                        export_payload += "\n"
                 export_ext, export_mime = "md", "text/markdown"
             else:
                 export_payload = json.dumps(
@@ -633,6 +700,9 @@ with st.sidebar:
     with col_clr:
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.messages = []
+            messages_by_doc[ws_key] = []
+            st.session_state.last_query_text = ""
+            st.session_state.last_query_time = 0.0
             st.rerun()
 
     st.caption(
@@ -685,10 +755,10 @@ with head_right:
             "[Security Policy](https://github.com/ShashankS1011/advanced-hybrid-rag/blob/main/SECURITY.md)"
         )
 
-if not active_key:
+if not provider_ready:
     st.warning(
-        "Host API Key Required: GROQ_API_KEY is not configured in .env or Streamlit Cloud Secrets. "
-        "Add your key at Streamlit Cloud > App Settings > Secrets to activate document querying."
+        "LLM Provider Configuration Required: Configure GROQ_API_KEY in .env or Streamlit Cloud Secrets "
+        "(or set LLM_PROVIDER=ollama / openai_compatible with LLM_BASE_URL) to activate document querying."
     )
 elif doc_paths and all(os.path.exists(p) for p in doc_paths):
     try:
@@ -779,10 +849,10 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                 user_query = chat_input_text
 
         if user_query:
-            if not active_key:
+            if not provider_ready:
                 st.error(
-                    "GROQ_API_KEY is not configured in the host environment or Streamlit Secrets. "
-                    "Please add GROQ_API_KEY in Streamlit Cloud > App Settings > Secrets to enable responses."
+                    "LLM provider is not configured in the host environment or Streamlit Secrets. "
+                    "Configure GROQ_API_KEY or set LLM_PROVIDER=ollama / openai_compatible."
                 )
                 st.stop()
 
@@ -820,6 +890,7 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
             st.session_state.last_query_time = now
             st.session_state.last_query_text = user_query.strip()
             st.session_state.messages.append({"role": "user", "content": user_query})
+            messages_by_doc[ws_key] = st.session_state.messages
 
             with st.chat_message("user"):
                 st.markdown(user_query)
@@ -853,6 +924,7 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                             no_results = "No relevant chunks were found for that question. Try rephrasing it or adjust retrieval settings."
                             st.warning(no_results)
                             st.session_state.messages.append({"role": "assistant", "content": no_results})
+                            messages_by_doc[ws_key] = st.session_state.messages
                             st.stop()
 
                         sources_info = []
@@ -913,6 +985,7 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                     )
                     st.markdown(citation_footer)
 
+                    citation_check = verify_answer_citations(str(full_answer), sources_info)
                     telemetry_data = {
                         "latency_s": gen_elapsed,
                         "cache": cache_label,
@@ -921,6 +994,8 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                         "sparse_weight": retrieval_meta.get("sparse_weight", settings.SPARSE_WEIGHT),
                         "mode": "Adaptive" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Static",
                         "sub_queries": len(retrieval_meta.get("sub_queries", [user_query])),
+                        "citation_status": citation_check["status"],
+                        "cited_pages": citation_check["cited_pages"],
                     }
                     _render_telemetry_chips(telemetry_data)
                     _render_chunk_cards(sources_info)
@@ -933,16 +1008,18 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                             "telemetry": telemetry_data,
                         }
                     )
+                    messages_by_doc[ws_key] = st.session_state.messages
                 except Exception as exc:
                     logger.exception("Search or generation failed")
                     safe_error = sanitize_error_message(exc)
                     st.error(f"Search or generation failed: {safe_error}")
                     st.session_state.messages.append({"role": "assistant", "content": f"Error: {safe_error}"})
+                    messages_by_doc[ws_key] = st.session_state.messages
 
     except Exception as exc:
         logger.exception("Error initializing the RAG pipeline")
         st.error(f"Error initializing the RAG pipeline: {sanitize_error_message(exc)}")
-elif not active_key:
+elif not provider_ready:
     pass
 else:
     st.info("Please upload a supported document (.pdf, .txt, .md, .csv, .tsv) in the sidebar to begin.")

@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock
 
 from src.ingest import DocumentIngestor
-from src.pipeline import QueryCache, RAGPipeline, decompose_query
+from src.pipeline import QueryCache, RAGPipeline, decompose_query, verify_answer_citations
 from src.retriever import apply_query_retrieval_settings, compute_adaptive_weights
 
 
@@ -336,3 +336,81 @@ def test_ocr_fallback_skips_gracefully_without_pytesseract(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", _no_tess)
     assert _ocr_pdf_page(MagicMock()) == ""
+
+
+def test_decompose_query_splits_interrogative_and_preserves_entity_pairs():
+    compound = "What was Q4 net revenue and what were the operational risks?"
+    parts = decompose_query(compound)
+    assert len(parts) == 2
+    assert "Q4 net revenue" in parts[0]
+    assert "operational risks" in parts[1]
+
+    entity_pair = "What was Q4 net revenue and EBITDA margin?"
+    assert decompose_query(entity_pair) == [entity_pair]
+
+
+def test_retrieve_chunks_balances_compound_subqueries(monkeypatch):
+    from langchain_core.documents import Document
+
+    from src.config import settings
+
+    pipe = object.__new__(RAGPipeline)
+
+    def _fake_invoke(sub_q: str):
+        if "revenue" in sub_q.lower():
+            return [
+                Document(page_content="Rev chunk 1", metadata={"page_number": 1}),
+                Document(page_content="Rev chunk 2", metadata={"page_number": 1}),
+                Document(page_content="Rev chunk 3", metadata={"page_number": 1}),
+                Document(page_content="Rev chunk 4", metadata={"page_number": 1}),
+            ]
+        return [
+            Document(page_content="Risk chunk 1", metadata={"page_number": 2}),
+            Document(page_content="Risk chunk 2", metadata={"page_number": 2}),
+        ]
+
+    mock_ret = MagicMock()
+    mock_ret.invoke.side_effect = _fake_invoke
+    pipe.retriever = mock_ret
+    monkeypatch.setattr(settings, "RERANK_TOP_N", 4)
+
+    docs = pipe.retrieve_chunks("What was revenue? What were the risks?")
+    contents = [d.page_content for d in docs]
+    assert len(contents) == 4
+    assert "Rev chunk 1" in contents
+    assert "Risk chunk 1" in contents
+
+
+def test_verify_answer_citations_states():
+    sources = [{"file": "report.pdf", "page": 1}, {"file": "report.pdf", "page": 3}]
+    ok = verify_answer_citations("Revenue reached $12.5M [Page 1] and EBITDA was 28.5% [Page 3].", sources)
+    assert ok["status"] == "verified"
+    assert ok["grounded"] is True
+    assert ok["valid_pages"] == [1, 3]
+    assert ok["unverified_pages"] == []
+
+    bad = verify_answer_citations("Revenue reached $99M [Page 42].", sources)
+    assert bad["status"] == "unverified"
+    assert bad["grounded"] is False
+    assert bad["unverified_pages"] == [42]
+
+    uncited = verify_answer_citations("I cannot find sufficient information.", sources)
+    assert uncited["status"] == "uncited"
+    assert uncited["grounded"] is False
+
+
+def test_settings_active_model_and_provider_readiness(monkeypatch):
+    from src.config import Settings
+
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    s_ollama = Settings(LLM_PROVIDER="ollama", LLM_MODEL="llama3.2", GROQ_API_KEY="")
+    assert s_ollama.active_model_name == "llama3.2"
+    assert s_ollama.is_provider_configured() is True
+
+    s_groq_missing = Settings(LLM_PROVIDER="groq")
+    assert s_groq_missing.GROQ_API_KEY == ""
+    assert s_groq_missing.is_provider_configured() is False
+
+    s_compat = Settings(LLM_PROVIDER="openai_compatible", LLM_BASE_URL="http://localhost:8001/v1", LLM_MODEL="qwen2.5")
+    assert s_compat.active_model_name == "qwen2.5"
+    assert s_compat.is_provider_configured() is True

@@ -44,6 +44,7 @@ class Settings:
     LLM_PROVIDER: str = "groq"
     LLM_BASE_URL: str = ""
     LLM_API_KEY: str = ""
+    LLM_MODEL: str = ""
     API_AUTH_TOKEN: str = ""
     CORS_ALLOW_ORIGINS: str = "*"
     API_RATE_LIMIT_RPM: int = 60
@@ -57,6 +58,7 @@ class Settings:
         self.LLM_PROVIDER = os.getenv("LLM_PROVIDER", self.LLM_PROVIDER).strip().lower() or "groq"
         self.LLM_BASE_URL = os.getenv("LLM_BASE_URL", self.LLM_BASE_URL).strip().rstrip("/")
         self.LLM_API_KEY = os.getenv("LLM_API_KEY", self.LLM_API_KEY).strip()
+        self.LLM_MODEL = os.getenv("LLM_MODEL", self.LLM_MODEL).strip()
         self.API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", self.API_AUTH_TOKEN).strip()
         self.CORS_ALLOW_ORIGINS = os.getenv("CORS_ALLOW_ORIGINS", self.CORS_ALLOW_ORIGINS).strip() or "*"
         self.API_RATE_LIMIT_RPM = int(os.getenv("API_RATE_LIMIT_RPM", self.API_RATE_LIMIT_RPM))
@@ -134,6 +136,25 @@ class Settings:
             raise ValueError("CACHE_TTL_SECONDS cannot be negative.")
         if self.API_RATE_LIMIT_RPM < 0:
             raise ValueError("API_RATE_LIMIT_RPM cannot be negative.")
+
+    @property
+    def active_model_name(self) -> str:
+        """Returns the resolved model identifier for the active LLM provider."""
+        provider = (self.LLM_PROVIDER or "groq").lower()
+        if provider in ("ollama", "openai_compatible") and self.LLM_MODEL:
+            return self.LLM_MODEL
+        return self.LLM_MODEL or self.GROQ_MODEL
+
+    def is_provider_configured(self) -> bool:
+        """Returns True when credentials/endpoints required for the configured LLM provider are present."""
+        provider = (self.LLM_PROVIDER or "groq").lower()
+        if provider == "groq":
+            return bool((self.GROQ_API_KEY or "").strip())
+        if provider == "ollama":
+            return True
+        if provider == "openai_compatible":
+            return bool((self.LLM_BASE_URL or "").strip())
+        return False
 
     def validate_runtime_configuration(self) -> None:
         if self.LLM_PROVIDER == "groq":
