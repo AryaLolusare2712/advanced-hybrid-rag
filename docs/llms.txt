@@ -8,6 +8,7 @@
 - [API Usage Examples](docs/api-examples.md): Copy-pasteable `curl` and streaming SSE examples for `/upload`, `/query`, `/stream`, `/compare`, `/jobs`, and `/metrics`.
 - [Technical Deep Dive & Benchmarks](docs/blog_hybrid_rag_benchmark.md): Design notes and reproducible 20-query public multi-corpus evaluation (`arXiv:2005.11401` + `IETF RFC 9110`).
 - [Colab CPU Benchmark Notebook](notebooks/benchmark_colab.ipynb): Zero-key reproducible benchmark in Google Colab.
+- [Colab Live UI & Ollama Notebook](notebooks/live_app_colab.ipynb): Run live Streamlit UI, FastAPI API, and Ollama free in Google Colab with zero credit card.
 
 ## Installation
 - Core SDK & CLI: `pip install advanced-hybrid-rag`

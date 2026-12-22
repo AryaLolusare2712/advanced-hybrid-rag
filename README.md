@@ -24,8 +24,9 @@ It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retriev
 Run the engine locally via Streamlit, FastAPI, or Docker Compose, or deploy your own private copy on Streamlit Community Cloud using your own `GROQ_API_KEY`:
 
 [![Deploy to Streamlit Cloud](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/deploy?repository=ShashankS1011/advanced-hybrid-rag&branch=main&mainModule=app.py)
+[![Launch Live App & Ollama in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/live_app_colab.ipynb)
 
-It preloads `data/financial_report.pdf` (`Acme Corporation Q4 2025`) or lets you upload custom PDFs, Markdown/text notes, and CSV/TSV datasets directly in the sidebar. For Streamlit Cloud deployments, set `GROQ_API_KEY` in **App Settings > Secrets**.
+It preloads `data/financial_report.pdf` (`Acme Corporation Q4 2025`) or lets you upload custom PDFs, Markdown/text notes, HTML files, and CSV/TSV datasets directly in the sidebar. Need a free no-card GPU/RAM host? Open [`notebooks/live_app_colab.ipynb`](notebooks/live_app_colab.ipynb) to run the live Streamlit UI, FastAPI server, and local **Ollama** right inside Google Colab. For Streamlit Cloud deployments, set `GROQ_API_KEY` in **App Settings > Secrets**.
 
 ---
 
