@@ -7,6 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb)
 
 An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
 
@@ -170,6 +171,10 @@ Compare retrieval strategies on any custom PDF:
 python -m src.evaluate --compare --pdf path/to/your_document.pdf --top-k 4 --output evaluation_report.json --markdown comparison.md
 ```
 
+Run the CPU-only retrieval comparison and public multi-corpus benchmark in your browser without cloning or setting any API keys:
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb) — [`notebooks/benchmark_colab.ipynb`](notebooks/benchmark_colab.ipynb)
+
 ### Plot a saved comparison
 
 After running either command above, render the saved report with Python's standard library. This step works offline and does not rerun retrieval.
@@ -208,6 +213,7 @@ python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_repor
 ├── .streamlit/               # Theme and server configuration
 ├── data/                     # Sample financial report and document storage
 ├── docs/assets/              # Repository social preview banner and benchmark charts
+├── notebooks/                # CPU-only Google Colab retrieval benchmark notebook
 ├── scripts/plot_benchmarks.py # Render a saved retrieval comparison as SVG
 ├── src/
 │   ├── api.py                # FastAPI REST and SSE streaming server
