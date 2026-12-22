@@ -1,0 +1,52 @@
+name: Auto-Update Open PR Branches
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-pr-branches:
+    name: Update Behind Pull Request Branches
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Update open PR branches behind main
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "open",
+              base: "main",
+              per_page: 50,
+            });
+
+            for (const pr of prs) {
+              if (pr.draft) continue;
+              try {
+                const detail = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                });
+                if (detail.data.mergeable_state === "behind") {
+                  await github.rest.pulls.updateBranch({
+                    owner,
+                    repo,
+                    pull_number: pr.number,
+                    expected_head_sha: detail.data.head.sha,
+                  });
+                  core.info(`Updated branch for PR #${pr.number}`);
+                }
+              } catch (err) {
+                core.info(`Skipped updating PR #${pr.number}: ${err.message}`);
+              }
+            }

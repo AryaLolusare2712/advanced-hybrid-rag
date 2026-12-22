@@ -33,7 +33,7 @@ New to the codebase? Read the [Start Here: Architecture Map & Contributor Roadma
 
 ## Quality Checks Before Submitting a PR
 
-Run linting, formatting, and the full test suite before committing:
+Run linting, formatting, and the full test suite before committing (or install `pre-commit` hooks via `pip install pre-commit && pre-commit install` using [`.pre-commit-config.yaml`](.pre-commit-config.yaml)):
 
 ```bash
 ruff check .

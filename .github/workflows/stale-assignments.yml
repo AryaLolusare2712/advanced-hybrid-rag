@@ -1,0 +1,113 @@
+name: Stale Assigned Issue Follow-Up
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  stale-assignments:
+    name: Check Inactive Issue Assignments
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Nudge or release stale assigned issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const now = Date.now();
+            const DAY_MS = 24 * 60 * 60 * 1000;
+            const NUDGE_DAYS = 7;
+            const UNASSIGN_DAYS = 14;
+            const NUDGE_MARKER = "<!-- stale-assignee-nudge -->";
+            const UNASSIGN_MARKER = "<!-- stale-assignee-unassign -->";
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              const externalAssignees = (issue.assignees || [])
+                .map((a) => a.login)
+                .filter((login) => login && login.toLowerCase() !== owner.toLowerCase());
+              if (externalAssignees.length === 0) continue;
+
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner,
+                repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+
+              const hasOpenLinkedPr = timeline.some(
+                (ev) =>
+                  ev.event === "cross-referenced" &&
+                  ev.source &&
+                  ev.source.issue &&
+                  ev.source.issue.pull_request &&
+                  ev.source.issue.state === "open"
+              );
+              if (hasOpenLinkedPr) continue;
+
+              const assignedEvents = timeline
+                .filter((ev) => ev.event === "assigned" && externalAssignees.includes(ev.assignee?.login))
+                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+              const lastAssignedAt = assignedEvents.length
+                ? new Date(assignedEvents[0].created_at).getTime()
+                : new Date(issue.updated_at).getTime();
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+
+              const assigneeActivityAfterAssign = comments.some(
+                (c) =>
+                  externalAssignees.includes(c.user?.login) &&
+                  new Date(c.created_at).getTime() > lastAssignedAt
+              );
+              if (assigneeActivityAfterAssign) continue;
+
+              const nudgeComment = comments.find((c) => (c.body || "").includes(NUDGE_MARKER));
+              const daysSinceAssigned = (now - lastAssignedAt) / DAY_MS;
+
+              if (daysSinceAssigned >= UNASSIGN_DAYS && nudgeComment) {
+                const daysSinceNudge = (now - new Date(nudgeComment.created_at).getTime()) / DAY_MS;
+                if (daysSinceNudge >= 7) {
+                  await github.rest.issues.removeAssignees({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    assignees: externalAssignees,
+                  });
+                  const mentions = externalAssignees.map((u) => `@${u}`).join(", ");
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body: `${UNASSIGN_MARKER}\n\nUnassigning ${mentions} due to 14 days without a linked pull request so other contributors can pick this up. You are welcome to comment again anytime if you would like to resume it.`,
+                  });
+                }
+              } else if (daysSinceAssigned >= NUDGE_DAYS && !nudgeComment) {
+                const mentions = externalAssignees.map((u) => `@${u}`).join(", ");
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: `${NUDGE_MARKER}\n\nHi ${mentions}, just checking in on your progress here. Let us know if you hit any blockers or need pointers before opening a pull request.`,
+                });
+              }
+            }

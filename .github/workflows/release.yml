@@ -83,3 +83,42 @@ jobs:
 
       - name: Publish distribution to PyPI
         uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  verify-pypi:
+    name: Verify PyPI Package Install
+    needs: publish-pypi
+    if: vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install published package in clean virtualenv and smoke-test
+        env:
+          PKG_TAG: ${{ github.ref_name }}
+        run: |
+          PKG_VERSION="${PKG_TAG#v}"
+          python -m venv /tmp/pypi_verify_venv
+          /tmp/pypi_verify_venv/bin/pip install --upgrade pip
+          installed=0
+          for attempt in 1 2 3 4 5 6; do
+            if /tmp/pypi_verify_venv/bin/pip install --no-cache-dir "advanced-hybrid-rag==${PKG_VERSION}"; then
+              installed=1
+              break
+            fi
+            echo "Attempt ${attempt} waiting for PyPI CDN propagation..."
+            sleep 15
+          done
+          if [ "${installed}" -ne 1 ]; then
+            echo "Failed to install advanced-hybrid-rag==${PKG_VERSION} from PyPI."
+            exit 1
+          fi
+          cd /tmp
+          /tmp/pypi_verify_venv/bin/hybrid-rag version
+          /tmp/pypi_verify_venv/bin/hybrid-rag-eval --help >/dev/null
+          /tmp/pypi_verify_venv/bin/python -c "import hybrid_rag; from hybrid_rag import RAGPipeline, DocumentIngestor, cli; p = cli._resolve_streamlit_app(); assert p is not None and p.is_file(), f'Missing bundled UI: {p}'; print('PyPI smoke verification passed:', hybrid_rag.__version__)"
