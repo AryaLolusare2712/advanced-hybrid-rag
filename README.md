@@ -10,7 +10,9 @@
 
 An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
 
-It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retrieval (BM25 + ChromaDB)**, **query-adaptive dynamic weighting**, **FlashRank cross-encoder reranking**, **multi-layered security guardrails**, and **Groq Llama 3 streaming** via both a **Streamlit Web UI** and a **FastAPI REST / SSE API**.
+It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retrieval (BM25 + ChromaDB)**, **query-adaptive dynamic weighting**, **FlashRank cross-encoder reranking**, **multi-layered security guardrails**, and **Groq / Ollama streaming** via both a **Streamlit Web UI** and a **FastAPI REST / SSE API**.
+
+![Advanced Production Hybrid RAG Engine Overview and Benchmark](docs/assets/social-preview.png)
 
 ---
 
@@ -146,10 +148,12 @@ Instead of evaluating only on toy 1-page samples, `src/evaluate.py --suite publi
 
 | Retrieval Strategy | Evidence Recall@4 | Rank-1 Hit@4 | MRR@4 | Missed Queries | Avg Latency |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BM25-Only (Lexical, Compound Tokens) | 75.00% | 60.00% | 0.6667 | 5 / 20 | 3.96 ms |
-| Dense-Only (`all-MiniLM-L6-v2` + Chroma) | 60.00% | 45.00% | 0.5000 | 8 / 20 | 33.30 ms |
-| Static Hybrid (BM25 + Dense, 0.5 / 0.5) | 75.00% | 45.00% | 0.5292 | 5 / 20 | 31.16 ms |
-| **Adaptive Hybrid + FlashRank Fusion** | **80.00%** | **55.00%** | **0.6250** | **4 / 20** | 176.74 ms |
+| BM25-Only (Lexical, Compound Tokens) | 75.00% | 60.00% | 0.6667 | 5 / 20 | 2.58 ms |
+| Dense-Only (`all-MiniLM-L6-v2` + Chroma) | 60.00% | 45.00% | 0.5000 | 8 / 20 | 15.73 ms |
+| Static Hybrid (BM25 + Dense, 0.5 / 0.5) | 75.00% | 45.00% | 0.5292 | 5 / 20 | 18.63 ms |
+| **Adaptive Hybrid + FlashRank Fusion** | **80.00%** | **55.00%** | **0.6250** | **4 / 20** | 70.41 ms |
+
+![Public Multi-Corpus Retrieval Benchmark](docs/assets/public_benchmark.svg)
 
 **Key Takeaways & Honest Error Analysis:**
 - **Dense-Only** (`all-MiniLM-L6-v2`) struggles on exact HTTP section IDs (`15.4.9`, `13.2.2`), status codes (`308`), and dense paper table numbers, missing **8/20** queries.
@@ -203,6 +207,7 @@ python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_repor
 ├── .github/                  # Workflows (CI, CodeQL, Lint, Docker, Security Audit), Dependabot, Templates
 ├── .streamlit/               # Theme and server configuration
 ├── data/                     # Sample financial report and document storage
+├── docs/assets/              # Repository social preview banner and benchmark charts
 ├── scripts/plot_benchmarks.py # Render a saved retrieval comparison as SVG
 ├── src/
 │   ├── api.py                # FastAPI REST and SSE streaming server
