@@ -119,6 +119,40 @@ def test_bm25_adapter_returns_empty_on_zero_match():
     assert results == []
 
 
+def test_bm25_index_persists_as_json_and_reloads_identical_rankings(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "CHROMA_DB_DIR", str(tmp_path))
+    monkeypatch.setattr(HybridRetrieverBuilder, "_get_or_create_embeddings", classmethod(lambda cls: object()))
+
+    documents = [
+        Document(
+            page_content="alpha beta gamma revenue", metadata={"doc_id": "d1", "source_file": "a.pdf", "page_number": 1}
+        ),
+        Document(page_content="alpha delta cost", metadata={"doc_id": "d1", "source_file": "a.pdf", "page_number": 2}),
+        Document(page_content="zeta eta risk", metadata={"doc_id": "d1", "source_file": "a.pdf", "page_number": 3}),
+    ]
+    builder = HybridRetrieverBuilder(documents, collection_name="test_bm25_persist")
+    cold = builder._build_sparse_retriever()
+    cold_hits = [d.page_content for d in cold.invoke("alpha beta")]
+
+    cache_file = tmp_path / "bm25_cache" / "test_bm25_persist.json"
+    assert cache_file.is_file()
+
+    # Warm reload should load from cache without re-tokenizing documents
+    monkeypatch.setattr(
+        BM25RetrieverAdapter,
+        "_tokenize",
+        staticmethod(lambda _text: (_ for _ in ()).throw(AssertionError("should load tokenized docs from cache"))),
+    )
+    warm = builder._build_sparse_retriever()
+    object.__setattr__(warm, "_tokenize", lambda q: q.lower().split())
+    warm_hits = [d.page_content for d in warm.invoke("alpha beta")]
+    assert warm_hits == cold_hits
+
+    # Fingerprint mismatch forces cache miss cleanly
+    wrong_fp = BM25RetrieverAdapter.load_index(cache_file, k=2, expected_fingerprint="stale_hash")
+    assert wrong_fp is None
+
+
 def test_rag_pipeline_requires_api_key(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "", raising=False)
 

@@ -12,13 +12,20 @@ from src.pipeline import RAGPipeline
 client = TestClient(app)
 
 
-def test_public_hybrid_rag_namespace_and_cli_version(capsys):
-    assert hybrid_rag.__version__ == "1.4.0"
+def test_public_hybrid_rag_namespace_and_cli_version(capsys, tmp_path, monkeypatch):
+    assert hybrid_rag.__version__ == "1.4.1"
     assert hybrid_rag.RAGPipeline is RAGPipeline
     exit_code = cli.main(["version"])
     assert exit_code == 0
     captured = capsys.readouterr()
-    assert "1.4.0" in captured.out
+    assert "1.4.1" in captured.out
+
+    # Verify CLI UI entrypoint resolves bundled hybrid_rag/streamlit_app.py outside a repo checkout
+    monkeypatch.chdir(tmp_path)
+    resolved_ui = cli._resolve_streamlit_app()
+    assert resolved_ui is not None
+    assert resolved_ui.name == "streamlit_app.py"
+    assert resolved_ui.is_file()
 
 
 def test_faithfulness_scoring_detects_hallucinated_numbers_and_abstention():

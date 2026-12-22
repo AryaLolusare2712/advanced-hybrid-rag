@@ -5,7 +5,7 @@
 [![Lint & Quality](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/lint.yml/badge.svg)](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/lint.yml)
 [![Docker Build](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml/badge.svg)](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![PyPI version](https://img.shields.io/pypi/v/advanced-hybrid-rag.svg)](https://pypi.org/project/advanced-hybrid-rag/)
+[![PyPI version](https://img.shields.io/pypi/v/advanced-hybrid-rag)](https://pypi.org/project/advanced-hybrid-rag/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb)
@@ -231,11 +231,15 @@ python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_repor
 ├── .streamlit/               # Theme and server configuration
 ├── data/                     # Sample financial report and document storage
 ├── docs/                     # Static GitHub Pages docs site, API examples, and benchmark assets
-├── hybrid_rag/               # Public Python package namespace and CLI (hybrid-rag)
+├── hybrid_rag/               # Public Python package namespace, CLI (hybrid-rag), and Streamlit UI module
 ├── notebooks/                # CPU-only Google Colab retrieval benchmark notebook
 ├── scripts/plot_benchmarks.py # Render a saved retrieval comparison as SVG
 ├── src/
 │   ├── api.py                # FastAPI REST and SSE streaming server
+│   ├── api_jobs.py           # Async background ingestion job state and workspace registry
+│   ├── api_metrics.py        # Query latency quantiles and Prometheus telemetry formatter
+│   ├── api_schemas.py        # Pydantic request/response schemas and query validators
+│   ├── api_security.py       # API auth, RPM rate limiting, and upload validation helpers
 │   ├── config.py             # Environment settings and runtime validation
 │   ├── evaluate.py           # Citation accuracy, hit-rate, and overlap benchmarks
 │   ├── ingest.py             # Multi-format loaders, PDF table parser, and chunker

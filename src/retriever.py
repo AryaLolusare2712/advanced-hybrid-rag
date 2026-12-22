@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import sys
+import tempfile
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -156,10 +159,85 @@ class BM25RetrieverAdapter(BaseRetriever):
     documents: list[Document]
     k: int = 12
 
-    def __init__(self, documents: Sequence[Document], k: int, **kwargs: Any):
-        super().__init__(documents=list(documents), k=max(1, int(k)), **kwargs)
-        tokenized_docs = [self._tokenize(doc.page_content) for doc in self.documents]
-        object.__setattr__(self, "_bm25", BM25Okapi(tokenized_docs))
+    def __init__(
+        self,
+        documents: Sequence[Document],
+        k: int,
+        tokenized_docs: Sequence[Sequence[str]] | None = None,
+        **kwargs: Any,
+    ):
+        docs_list = list(documents)
+        super().__init__(documents=docs_list, k=max(1, int(k)), **kwargs)
+        if tokenized_docs is not None and len(tokenized_docs) == len(docs_list):
+            tokens = [list(toks) for toks in tokenized_docs]
+        else:
+            tokens = [self._tokenize(doc.page_content) for doc in self.documents]
+        object.__setattr__(self, "_tokenized_docs", tokens)
+        object.__setattr__(self, "_bm25", BM25Okapi(tokens))
+
+    def save_index(self, file_path: str | Path, fingerprint: str = "") -> Path:
+        """Persists the tokenized BM25 corpus and documents atomically as safe JSON."""
+        target = Path(file_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tokens = getattr(self, "_tokenized_docs", None)
+        if tokens is None:
+            tokens = [self._tokenize(doc.page_content) for doc in self.documents]
+        payload = {
+            "version": 1,
+            "fingerprint": fingerprint,
+            "documents": [
+                {"page_content": doc.page_content, "metadata": dict(doc.metadata or {})} for doc in self.documents
+            ],
+            "tokenized_docs": tokens,
+        }
+        fd, tmp_path = tempfile.mkstemp(prefix=".bm25_", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.replace(tmp_path, target)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+        return target
+
+    @classmethod
+    def load_index(
+        cls,
+        file_path: str | Path,
+        k: int,
+        expected_fingerprint: str | None = None,
+    ) -> BM25RetrieverAdapter | None:
+        """Loads a persisted JSON BM25 corpus if present and matching the expected fingerprint."""
+        target = Path(file_path)
+        if not target.is_file():
+            return None
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        if expected_fingerprint is not None and data.get("fingerprint") != expected_fingerprint:
+            return None
+
+        raw_docs = data.get("documents")
+        raw_tokens = data.get("tokenized_docs")
+        if (
+            not isinstance(raw_docs, list)
+            or not isinstance(raw_tokens, list)
+            or len(raw_docs) != len(raw_tokens)
+            or not raw_docs
+        ):
+            return None
+
+        docs: list[Document] = []
+        for entry in raw_docs:
+            if not isinstance(entry, dict) or not isinstance(entry.get("page_content"), str):
+                return None
+            meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+            docs.append(Document(page_content=entry["page_content"], metadata=meta))
+        return cls(docs, k=k, tokenized_docs=raw_tokens)
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
@@ -257,9 +335,33 @@ class HybridRetrieverBuilder:
                 vectorstore.add_documents(self.documents[start_idx : start_idx + batch_size])
         return vectorstore.as_retriever(search_kwargs={"k": settings.DENSE_K})
 
+    @staticmethod
+    def _compute_chunks_fingerprint(documents: Sequence[Document]) -> str:
+        hasher = hashlib.sha256()
+        hasher.update(str(len(documents)).encode("utf-8"))
+        for doc in documents:
+            meta = doc.metadata or {}
+            hasher.update(str(meta.get("doc_id", "")).encode("utf-8"))
+            hasher.update(str(meta.get("source_file", "")).encode("utf-8"))
+            hasher.update(str(meta.get("page_number", "")).encode("utf-8"))
+            hasher.update(doc.page_content.encode("utf-8"))
+        return hasher.hexdigest()
+
     def _build_sparse_retriever(self):
-        """Initializes a BM25 keyword retriever without deprecated wrappers."""
-        return BM25RetrieverAdapter(self.documents, settings.SPARSE_K)
+        """Initializes a BM25 keyword retriever with safe JSON disk persistence per collection."""
+        cache_path = Path(settings.CHROMA_DB_DIR) / "bm25_cache" / f"{self.collection_name}.json"
+        fingerprint = self._compute_chunks_fingerprint(self.documents)
+        cached = BM25RetrieverAdapter.load_index(cache_path, settings.SPARSE_K, expected_fingerprint=fingerprint)
+        if cached is not None:
+            logger.info("Loaded persisted BM25 index from cache: %s", cache_path)
+            return cached
+
+        adapter = BM25RetrieverAdapter(self.documents, settings.SPARSE_K)
+        try:
+            adapter.save_index(cache_path, fingerprint=fingerprint)
+        except OSError as exc:
+            logger.debug("Skipping BM25 index cache write: %s", exc)
+        return adapter
 
     def _build_fallback_retriever(self, query: str = ""):
         """Builds a hybrid ensemble retriever using static or adaptive weights."""

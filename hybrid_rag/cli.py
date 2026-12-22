@@ -18,6 +18,7 @@ def _resolve_streamlit_app(explicit_path: str | None = None) -> Path | None:
         candidate = Path(explicit_path).expanduser().resolve()
         return candidate if candidate.is_file() else None
     for candidate in (
+        Path(__file__).resolve().parent / "streamlit_app.py",
         Path.cwd() / "app.py",
         Path(__file__).resolve().parent.parent / "app.py",
     ):
