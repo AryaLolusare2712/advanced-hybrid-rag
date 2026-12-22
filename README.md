@@ -150,6 +150,8 @@ hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?" --json
 </details>
 
 ```bash
+hybrid-rag health --json       # Verify storage permissions & LLM provider readiness
+hybrid-rag ingest data/financial_report.pdf   # Pre-warm vector, BM25 & chunk caches
 hybrid-rag ui                  # Launch Streamlit UI (:8501)
 hybrid-rag serve               # Launch FastAPI server (:8000)
 ```
@@ -192,8 +194,9 @@ curl -X DELETE "http://localhost:8000/documents/<doc_id>"
 ```bash
 docker pull ghcr.io/shashanks1011/advanced-hybrid-rag:latest
 docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest
-# Or build both UI + API locally:
+# Build UI + API locally, or include an air-gapped Ollama service via Compose profile:
 docker compose up --build
+LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile ollama up --build
 ```
 Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`.
 

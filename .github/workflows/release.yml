@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -55,6 +57,12 @@ jobs:
           name: python-distributions
           path: dist/
           retention-days: 7
+
+      - name: Attest package build provenance
+        if: github.repository_owner == 'ShashankS1011'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

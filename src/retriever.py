@@ -113,6 +113,7 @@ class HybridFlashrankRetriever(BaseRetriever):
     base_compressor: Any
     top_n: int = 4
     rerank_weight: float = 0.70
+    similarity_threshold: float = 0.0
 
     @time_execution
     def _get_relevant_documents(
@@ -138,21 +139,60 @@ class HybridFlashrankRetriever(BaseRetriever):
 
         scored: list[tuple[float, Document]] = []
         prior_weight = max(0.0, 1.0 - self.rerank_weight)
+        threshold = float(self.similarity_threshold or 0.0)
         for doc in reranked:
             sig = doc.page_content.strip()[:160]
             ce_score = float(doc.metadata.get("relevance_score", getattr(doc, "relevance_score", 0.0)) or 0.0)
             prior = rank_priors.get(sig, 0.0)
-            blended = (self.rerank_weight * ce_score) + (prior_weight * prior)
+            blended = round((self.rerank_weight * ce_score) + (prior_weight * prior), 4)
+            if threshold > 0.0 and blended < threshold:
+                continue
             doc.metadata["cross_encoder_score"] = round(ce_score, 4)
-            doc.metadata["relevance_score"] = round(blended, 4)
+            doc.metadata["relevance_score"] = blended
             try:
-                object.__setattr__(doc, "relevance_score", round(blended, 4))
+                object.__setattr__(doc, "relevance_score", blended)
             except Exception:
                 pass
             scored.append((blended, doc))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [doc for _, doc in scored[: max(1, int(self.top_n))]]
+
+
+class HybridRetrieverAdapter(BaseRetriever):
+    """Retriever adapter enforcing an optional minimum similarity_threshold over wrapped results."""
+
+    base_retriever: Any
+    similarity_threshold: float = 0.0
+
+    def __init__(
+        self,
+        base_retriever: Any,
+        similarity_threshold: float = 0.0,
+        **kwargs: Any,
+    ):
+        super().__init__(
+            base_retriever=base_retriever,
+            similarity_threshold=max(0.0, float(similarity_threshold)),
+            **kwargs,
+        )
+
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun | None = None
+    ) -> list[Document]:
+        docs = list(self.base_retriever.invoke(query))
+        threshold = float(self.similarity_threshold or 0.0)
+        if threshold <= 0.0:
+            return docs
+        kept: list[Document] = []
+        for doc in docs:
+            score = getattr(doc, "relevance_score", None)
+            if score is None and isinstance(getattr(doc, "metadata", None), dict):
+                score = doc.metadata.get("relevance_score")
+            if isinstance(score, (int, float)) and float(score) < threshold:
+                continue
+            kept.append(doc)
+        return kept
 
 
 class BM25RetrieverAdapter(BaseRetriever):
@@ -409,6 +449,7 @@ class HybridRetrieverBuilder:
                 base_retriever=ensemble,
                 base_compressor=compressor,
                 top_n=min(settings.RERANK_TOP_N, len(self.documents)),
+                similarity_threshold=float(getattr(settings, "SCORE_THRESHOLD", 0.0) or 0.0),
             )
             logger.info(
                 "Hybrid + FlashRank retriever initialized successfully for collection: %s", self.collection_name
@@ -417,3 +458,52 @@ class HybridRetrieverBuilder:
         except Exception as exc:  # pragma: no cover - exercised in runtime integration
             logger.warning("FlashRank reranking failed, using hybrid fallback retriever. Error: %s", exc)
             return ensemble
+
+
+def purge_collection_artifacts(
+    doc_id: str,
+    chroma_dir: str | Path | None = None,
+    collection_prefix: str | None = None,
+) -> dict[str, int]:
+    """Deletes persisted Chroma collections, BM25 cache JSON, and chunk cache JSON for a doc_id."""
+    root = Path(chroma_dir or settings.CHROMA_DB_DIR)
+    prefix = collection_prefix or settings.CHROMA_COLLECTION_NAME
+    counts = {"collections_deleted": 0, "bm25_files_deleted": 0, "chunk_files_deleted": 0}
+    if not doc_id or not root.exists():
+        return counts
+
+    target_markers = (f"{prefix}_{doc_id}_", f"{prefix}_ws_{doc_id}_")
+    try:
+        import chromadb
+
+        client = chromadb.PersistentClient(path=str(root))
+        for col in client.list_collections():
+            col_name = getattr(col, "name", str(col))
+            if any(col_name.startswith(marker) for marker in target_markers) or col_name == f"{prefix}_{doc_id}":
+                client.delete_collection(name=col_name)
+                counts["collections_deleted"] += 1
+    except Exception as exc:
+        logger.debug("Skipping Chroma collection purge for %s: %s", doc_id, exc)
+
+    bm25_dir = root / "bm25_cache"
+    if bm25_dir.is_dir():
+        for json_file in bm25_dir.glob("*.json"):
+            if any(json_file.name.startswith(marker) for marker in target_markers) or doc_id in json_file.stem:
+                try:
+                    json_file.unlink()
+                    counts["bm25_files_deleted"] += 1
+                except OSError:
+                    pass
+
+    chunk_dir = root / "chunk_cache"
+    if chunk_dir.is_dir():
+        for json_file in chunk_dir.glob("*.json"):
+            try:
+                data = json.loads(json_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("doc_id") == doc_id:
+                    json_file.unlink()
+                    counts["chunk_files_deleted"] += 1
+            except (OSError, ValueError):
+                pass
+
+    return counts

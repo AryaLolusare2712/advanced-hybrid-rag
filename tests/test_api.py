@@ -652,3 +652,43 @@ def test_health_readiness_returns_503_when_llm_unconfigured(tmp_path, monkeypatc
     assert data["status"] == "not_ready"
     assert data["checks"]["chromadb"]["status"] == "ok"
     assert data["checks"]["llm"]["status"] == "error"
+
+
+def test_openapi_metadata_json_logging_and_disk_purge(tmp_path, monkeypatch):
+    import json
+    import logging
+
+    from hybrid_rag import __version__
+    from src.logging_utils import JsonFormatter
+    from src.retriever import purge_collection_artifacts
+
+    # 1. OpenAPI tags, dynamic version, and schema examples
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == __version__
+    tag_names = {t["name"] for t in spec.get("tags", [])}
+    assert {"Operations", "Ingestion & Workspaces", "Retrieval & Q&A"}.issubset(tag_names)
+    assert "example" in spec["components"]["schemas"]["QueryRequest"]
+
+    # 2. Structured JSON formatter
+    record = logging.LogRecord("src.api", logging.INFO, "api.py", 1, "GET /health -> 200", (), None)
+    record.request_id = "req_1234"
+    formatted = json.loads(JsonFormatter().format(record))
+    assert formatted["request_id"] == "req_1234"
+    assert formatted["message"] == "GET /health -> 200"
+
+    # 3. Disk cache & Chroma artifact purge on DELETE /documents/{doc_id}
+    chroma_dir = tmp_path / "chroma"
+    bm25_dir = chroma_dir / "bm25_cache"
+    chunk_dir = chroma_dir / "chunk_cache"
+    bm25_dir.mkdir(parents=True)
+    chunk_dir.mkdir(parents=True)
+    bm25_file = bm25_dir / "advanced_hybrid_rag_doc_purge_1_abc.json"
+    bm25_file.write_text("{}", encoding="utf-8")
+    chunk_file = chunk_dir / "deadbeef.json"
+    chunk_file.write_text('{"version": 1, "doc_id": "doc_purge_1", "chunks": []}', encoding="utf-8")
+
+    purged = purge_collection_artifacts("doc_purge_1", chroma_dir, "advanced_hybrid_rag")
+    assert purged["bm25_files_deleted"] == 1
+    assert purged["chunk_files_deleted"] == 1
+    assert not bm25_file.exists()
+    assert not chunk_file.exists()

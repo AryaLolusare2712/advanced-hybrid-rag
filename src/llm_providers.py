@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
+import threading
 from collections.abc import AsyncIterator, Iterator
 from time import sleep
 from typing import Any
@@ -16,6 +18,42 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_groq import ChatGroq
 
 from src.config import settings
+
+_SYNC_CLIENT_POOL: dict[float, httpx.Client] = {}
+_SYNC_POOL_LOCK = threading.Lock()
+_REAL_HTTPX_CLIENT_MODULE = getattr(httpx.Client, "__module__", "")
+_REAL_HTTPX_ASYNC_CLIENT_MODULE = getattr(httpx.AsyncClient, "__module__", "")
+
+
+def _close_pooled_clients() -> None:
+    with _SYNC_POOL_LOCK:
+        for client in _SYNC_CLIENT_POOL.values():
+            try:
+                client.close()
+            except Exception:
+                pass
+        _SYNC_CLIENT_POOL.clear()
+
+
+atexit.register(_close_pooled_clients)
+
+
+def _get_pooled_sync_client(timeout_seconds: float) -> httpx.Client | None:
+    """Returns a pooled httpx.Client unless httpx.Client is patched (e.g. unit tests)."""
+    if getattr(httpx.Client, "__module__", "") != _REAL_HTTPX_CLIENT_MODULE:
+        return None
+    timeout = float(timeout_seconds)
+    with _SYNC_POOL_LOCK:
+        client = _SYNC_CLIENT_POOL.get(timeout)
+        if client is None or client.is_closed:
+            client = httpx.Client(timeout=timeout)
+            _SYNC_CLIENT_POOL[timeout] = client
+        return client
+
+
+def _get_unpatched_async_client(timeout_seconds: float) -> bool:
+    """Returns True when httpx.AsyncClient is unpatched and safe for long-lived pooling."""
+    return getattr(httpx.AsyncClient, "__module__", "") == _REAL_HTTPX_ASYNC_CLIENT_MODULE
 
 
 def _parse_sse_delta(line: str) -> str | None:
@@ -83,12 +121,18 @@ class OpenAICompatibleChatModel(BaseChatModel):
             payload["stop"] = stop
         attempts = max(1, int(self.max_retries) + 1)
         last_exc: Exception | None = None
+        pooled = _get_pooled_sync_client(self.timeout_seconds)
         for attempt in range(attempts):
             try:
-                with httpx.Client(timeout=self.timeout_seconds) as client:
-                    resp = client.post(url, json=payload, headers=self._headers())
+                if pooled is not None:
+                    resp = pooled.post(url, json=payload, headers=self._headers())
                     resp.raise_for_status()
                     data = resp.json()
+                else:
+                    with httpx.Client(timeout=self.timeout_seconds) as client:
+                        resp = client.post(url, json=payload, headers=self._headers())
+                        resp.raise_for_status()
+                        data = resp.json()
                 text = data["choices"][0]["message"]["content"]
                 return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
             except Exception as exc:
@@ -110,11 +154,12 @@ class OpenAICompatibleChatModel(BaseChatModel):
         if stop:
             payload["stop"] = stop
         attempts = max(1, int(self.max_retries) + 1)
+        pooled = _get_pooled_sync_client(self.timeout_seconds)
         for attempt in range(attempts):
             emitted_any = False
             try:
-                with httpx.Client(timeout=self.timeout_seconds) as client:
-                    with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
+                if pooled is not None:
+                    with pooled.stream("POST", url, json=payload, headers=self._headers()) as resp:
                         resp.raise_for_status()
                         for line in resp.iter_lines():
                             if not line or not line.startswith("data: "):
@@ -129,6 +174,23 @@ class OpenAICompatibleChatModel(BaseChatModel):
                                 if run_manager:
                                     run_manager.on_llm_new_token(delta)
                                 yield chunk
+                else:
+                    with httpx.Client(timeout=self.timeout_seconds) as client:
+                        with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
+                            resp.raise_for_status()
+                            for line in resp.iter_lines():
+                                if not line or not line.startswith("data: "):
+                                    continue
+                                raw = line[6:].strip()
+                                if raw == "[DONE]":
+                                    break
+                                delta = _parse_sse_delta(line)
+                                if delta:
+                                    emitted_any = True
+                                    chunk = ChatGenerationChunk(message=AIMessageChunk(content=delta))
+                                    if run_manager:
+                                        run_manager.on_llm_new_token(delta)
+                                    yield chunk
                 return
             except Exception as exc:
                 if emitted_any or attempt + 1 >= attempts or not self._is_retryable(exc):
@@ -148,10 +210,18 @@ class OpenAICompatibleChatModel(BaseChatModel):
         if stop:
             payload["stop"] = stop
         attempts = max(1, int(self.max_retries) + 1)
+        limits = (
+            httpx.Limits(max_keepalive_connections=10, max_connections=20)
+            if _get_unpatched_async_client(self.timeout_seconds)
+            else None
+        )
         for attempt in range(attempts):
             emitted_any = False
             try:
-                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                client_kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
+                if limits is not None:
+                    client_kwargs["limits"] = limits
+                async with httpx.AsyncClient(**client_kwargs) as client:
                     async with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():

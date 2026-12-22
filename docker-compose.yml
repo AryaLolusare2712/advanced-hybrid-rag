@@ -51,3 +51,18 @@ services:
       start_period: 20s
     command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
 
+  # Optional zero-API-key offline Ollama server:
+  # Run with: LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile ollama up
+  ollama:
+    image: ollama/ollama:latest
+    container_name: hybrid-rag-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+volumes:
+  ollama_data:
+

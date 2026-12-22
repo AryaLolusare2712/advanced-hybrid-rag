@@ -8,6 +8,7 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import monotonic, perf_counter
 from typing import Any
@@ -30,11 +31,23 @@ logger = logging.getLogger(__name__)
 
 
 class QueryCache:
-    """Thread-safe LRU in-memory cache with optional TTL expiration for query responses."""
+    """Thread-safe LRU in-memory cache with TTL expiration and optional near-duplicate semantic matching."""
 
-    def __init__(self, max_size: int = 128, ttl_seconds: float | None = None):
+    _SEMANTIC_STOPWORDS = frozenset(
+        {"the", "a", "an", "is", "was", "were", "are", "what", "when", "where", "how", "which", "of", "in", "on", "to"}
+    )
+
+    def __init__(
+        self,
+        max_size: int = 128,
+        ttl_seconds: float | None = None,
+        semantic_threshold: float | None = None,
+    ):
         self.max_size = max(1, int(max_size))
         self.ttl_seconds = float(settings.CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds)
+        self.semantic_threshold = float(
+            settings.CACHE_SEMANTIC_THRESHOLD if semantic_threshold is None else semantic_threshold
+        )
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]] = OrderedDict()
         self.hits = 0
@@ -44,21 +57,61 @@ class QueryCache:
     def _normalize(query: str) -> str:
         return " ".join((query or "").strip().lower().split())
 
+    @classmethod
+    def _semantic_signature(cls, normalized_key: str) -> tuple[str, set[str], set[str]]:
+        base_query, _, scope_suffix = normalized_key.partition("||")
+        numbers = set(re.findall(r"\d+(?:\.\d+)?", base_query))
+        tokens = {
+            tok for tok in re.findall(r"[a-z0-9]+", base_query) if tok not in cls._SEMANTIC_STOPWORDS and len(tok) >= 2
+        }
+        return scope_suffix, numbers, tokens
+
     def get(self, doc_id: str, query: str) -> dict[str, Any] | None:
-        key = (doc_id, self._normalize(query))
+        normalized = self._normalize(query)
+        key = (doc_id, normalized)
+        now = monotonic()
         with self._lock:
             entry = self._cache.get(key)
-            if entry is None:
-                self.misses += 1
-                return None
-            expires_at, payload = entry
-            if expires_at > 0.0 and monotonic() > expires_at:
-                self._cache.pop(key, None)
-                self.misses += 1
-                return None
-            self._cache.move_to_end(key)
-            self.hits += 1
-            return payload
+            if entry is not None:
+                expires_at, payload = entry
+                if expires_at > 0.0 and now > expires_at:
+                    self._cache.pop(key, None)
+                    self.misses += 1
+                    return None
+                self._cache.move_to_end(key)
+                self.hits += 1
+                return payload
+
+            threshold = float(self.semantic_threshold)
+            if 0.0 < threshold < 1.0:
+                req_suffix, req_nums, req_tokens = self._semantic_signature(normalized)
+                if len(req_tokens) >= 3:
+                    best_key: tuple[str, str] | None = None
+                    best_score = 0.0
+                    expired_keys: list[tuple[str, str]] = []
+                    for candidate_key, (expires_at, _) in self._cache.items():
+                        if candidate_key[0] != doc_id:
+                            continue
+                        if expires_at > 0.0 and now > expires_at:
+                            expired_keys.append(candidate_key)
+                            continue
+                        cand_suffix, cand_nums, cand_tokens = self._semantic_signature(candidate_key[1])
+                        if cand_suffix != req_suffix or req_nums != cand_nums or not cand_tokens:
+                            continue
+                        overlap = len(req_tokens.intersection(cand_tokens)) / len(req_tokens.union(cand_tokens))
+                        if overlap >= threshold and overlap > best_score:
+                            best_score = overlap
+                            best_key = candidate_key
+                    for exp_k in expired_keys:
+                        self._cache.pop(exp_k, None)
+                    if best_key is not None:
+                        _, payload = self._cache[best_key]
+                        self._cache.move_to_end(best_key)
+                        self.hits += 1
+                        return payload
+
+            self.misses += 1
+            return None
 
     def set(self, doc_id: str, query: str, data: dict[str, Any]) -> None:
         key = (doc_id, self._normalize(query))
@@ -158,8 +211,34 @@ def decompose_query(query: str) -> list[str]:
     return [clean]
 
 
+def _find_best_evidence_span(claim_text: str, page_sources: Sequence[tuple[str, str]]) -> dict[str, Any] | None:
+    """Matches a cited claim sentence to the highest-overlap source sentence for provenance UI highlighting."""
+    claim_tokens = {tok for tok in re.findall(r"[a-z0-9]+", claim_text.lower()) if len(tok) >= 3}
+    if not claim_tokens:
+        return None
+    best_score = 0.0
+    best_file = "Document"
+    best_quote = ""
+    for src_file, text in page_sources:
+        candidates = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text or "") if len(s.strip()) >= 8]
+        if not candidates and (text or "").strip():
+            candidates = [(text or "").strip()[:240]]
+        for cand in candidates:
+            cand_tokens = {tok for tok in re.findall(r"[a-z0-9]+", cand.lower()) if len(tok) >= 3}
+            if not cand_tokens:
+                continue
+            score = len(claim_tokens.intersection(cand_tokens)) / len(claim_tokens)
+            if score > best_score:
+                best_score = score
+                best_file = src_file
+                best_quote = cand[:260]
+    if not best_quote:
+        return None
+    return {"file": best_file, "quote": best_quote, "overlap_score": round(best_score, 4)}
+
+
 def verify_answer_citations(answer: str, sources: Sequence[Any]) -> dict[str, Any]:
-    """Verifies that [Page X] citations in an answer correspond to retrieved source pages."""
+    """Verifies that [Page X] citations correspond to retrieved sources and extracts quote spans."""
     cited_pages: list[int] = []
     for raw_page in re.findall(r"\[Page\s+(\d+)", answer or "", re.IGNORECASE):
         page_num = int(raw_page)
@@ -167,20 +246,45 @@ def verify_answer_citations(answer: str, sources: Sequence[Any]) -> dict[str, An
             cited_pages.append(page_num)
 
     available_pages: set[int] = set()
+    sources_by_page: dict[int, list[tuple[str, str]]] = {}
     for src in sources or []:
         page_val = None
+        src_file = "Document"
+        src_text = ""
         if isinstance(src, dict):
             page_val = src.get("page")
+            src_file = str(src.get("file") or "Document")
+            src_text = str(src.get("text") or "")
         else:
             meta = getattr(src, "metadata", {}) or {}
             page_val = meta.get("page_number")
+            src_file = str(meta.get("source_file") or "Document")
+            src_text = str(getattr(src, "page_content", "") or "")
+        resolved_page: int | None = None
         if isinstance(page_val, int):
-            available_pages.add(page_val)
+            resolved_page = page_val
         elif isinstance(page_val, str) and page_val.isdigit():
-            available_pages.add(int(page_val))
+            resolved_page = int(page_val)
+        if resolved_page is not None:
+            available_pages.add(resolved_page)
+            sources_by_page.setdefault(resolved_page, []).append((src_file, src_text))
 
     valid_pages = [p for p in cited_pages if p in available_pages]
     unverified_pages = [p for p in cited_pages if p not in available_pages]
+
+    evidence_spans: list[dict[str, Any]] = []
+    for sent in [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", answer or "") if s.strip()]:
+        sent_pages = [int(p) for p in re.findall(r"\[Page\s+(\d+)", sent, re.IGNORECASE)]
+        if not sent_pages:
+            continue
+        clean_claim = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", sent, flags=re.IGNORECASE).strip()
+        for pg in sent_pages:
+            page_entries = sources_by_page.get(pg, [])
+            if not page_entries:
+                continue
+            matched = _find_best_evidence_span(clean_claim, page_entries)
+            if matched:
+                evidence_spans.append({"page": pg, "claim": clean_claim, **matched})
 
     if not cited_pages:
         status = "uncited"
@@ -192,13 +296,16 @@ def verify_answer_citations(answer: str, sources: Sequence[Any]) -> dict[str, An
         status = "verified"
         grounded = True
 
-    return {
+    payload = {
         "status": status,
         "grounded": grounded,
         "cited_pages": cited_pages,
         "valid_pages": valid_pages,
         "unverified_pages": unverified_pages,
     }
+    if evidence_spans:
+        payload["evidence_spans"] = evidence_spans
+    return payload
 
 
 class RAGPipeline:
@@ -480,10 +587,17 @@ class RAGPipeline:
         start = perf_counter()
         dense_w, sparse_w = apply_query_retrieval_settings(self.retriever, search_query)
         if len(sub_queries) > 1:
-            per_subquery_hits: list[list[Any]] = []
-            for sub_q in sub_queries:
-                dense_w, sparse_w = apply_query_retrieval_settings(self.retriever, sub_q)
-                per_subquery_hits.append(list(self.retriever.invoke(sub_q)))
+            per_subquery_weights = [apply_query_retrieval_settings(self.retriever, sub_q) for sub_q in sub_queries]
+            dense_w, sparse_w = per_subquery_weights[0]
+            can_parallelize = len(set(per_subquery_weights)) == 1
+            if can_parallelize:
+                with ThreadPoolExecutor(max_workers=min(4, len(sub_queries))) as executor:
+                    per_subquery_hits = [list(hits) for hits in executor.map(self.retriever.invoke, sub_queries)]
+            else:
+                per_subquery_hits = []
+                for sub_q in sub_queries:
+                    dense_w, sparse_w = apply_query_retrieval_settings(self.retriever, sub_q)
+                    per_subquery_hits.append(list(self.retriever.invoke(sub_q)))
 
             # Round-robin fuse hits across every sub-query so early clauses never starve later clauses
             fused: list[Any] = []

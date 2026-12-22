@@ -283,3 +283,32 @@ def test_rag_pipeline_chunk_cache_skips_reingestion_and_invalidates(tmp_path, mo
         monkeypatch.setattr(settings, "CHUNK_SIZE", settings.CHUNK_SIZE + 50)
         RAGPipeline(str(sample_file))
         assert calls == {"load": 2, "chunk": 2}
+
+
+def test_parallel_subquery_retrieval_and_semantic_cache_and_spans(mock_pipeline):
+    # 1. Parallel sub-query fusion preserves hits across clauses
+    mock_pipeline.retriever.invoke.side_effect = [
+        [Document(page_content="Q4 2025 revenue was $12.5M.", metadata={"source_file": "a.pdf", "page_number": 1})],
+        [Document(page_content="FY2026 risk is cloud capacity.", metadata={"source_file": "a.pdf", "page_number": 2})],
+    ]
+    hits = mock_pipeline.retrieve_chunks("What was Q4 2025 revenue? What is FY2026 risk?")
+    assert len(hits) == 2
+
+    # 2. Semantic cache matches paraphrased phrasing safely but rejects numeric changes
+    cache = QueryCache(max_size=8, semantic_threshold=0.6)
+    cache.set("doc_1", "total net revenue recorded Q4 2025", {"answer": "$12.5M", "sources": []})
+    assert cache.get("doc_1", "recorded total net revenue in Q4 2025?") is not None
+    assert cache.get("doc_1", "total net revenue recorded Q4 2024") is None
+
+    # 3. verify_answer_citations attaches evidence_spans when sources have matching excerpts
+    sources = [
+        {
+            "file": "report.pdf",
+            "page": 1,
+            "text": "Acme Corporation expanded cloud regions. Total net revenue reached $12.5 Million in Q4 2025.",
+        }
+    ]
+    verified = verify_answer_citations("Total net revenue reached $12.5 Million in Q4 2025 [Page 1].", sources)
+    assert verified["grounded"] is True
+    assert verified["evidence_spans"][0]["page"] == 1
+    assert "$12.5 Million" in verified["evidence_spans"][0]["quote"]

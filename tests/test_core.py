@@ -236,3 +236,21 @@ def test_time_execution_logs_a_failure_and_reraises(caplog):
 def test_chunking_and_retrieval_are_timed():
     assert hasattr(DocumentIngestor.chunk_documents, "__wrapped__")
     assert hasattr(BM25RetrieverAdapter._get_relevant_documents, "__wrapped__")
+
+
+def test_hybrid_retriever_adapter_filters_by_similarity_threshold():
+    from unittest.mock import MagicMock
+
+    from langchain_core.documents import Document
+
+    from src.retriever import HybridRetrieverAdapter
+
+    high_doc = Document(page_content="Revenue was $12.5M.", metadata={"relevance_score": 0.91})
+    low_doc = Document(page_content="Unrelated boilerplate.", metadata={"relevance_score": 0.18})
+    base = MagicMock()
+    base.invoke.return_value = [high_doc, low_doc]
+
+    adapter = HybridRetrieverAdapter(base_retriever=base, similarity_threshold=0.5)
+    filtered = adapter.invoke("revenue")
+    assert len(filtered) == 1
+    assert filtered[0].page_content == "Revenue was $12.5M."

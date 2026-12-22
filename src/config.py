@@ -52,6 +52,9 @@ class Settings:
     CORS_ALLOW_ORIGINS: str = "*"
     API_RATE_LIMIT_RPM: int = 60
     MAX_JOB_AGE_SECONDS: float = 3600.0
+    LOG_FORMAT: str = "text"
+    PREWARM_ON_STARTUP: bool = False
+    CACHE_SEMANTIC_THRESHOLD: float = 0.90
 
     def __post_init__(self) -> None:
         self.ENABLE_QUERY_CACHE = os.getenv("ENABLE_QUERY_CACHE", "true").lower() in ("true", "1", "yes")
@@ -67,6 +70,9 @@ class Settings:
         self.CORS_ALLOW_ORIGINS = os.getenv("CORS_ALLOW_ORIGINS", self.CORS_ALLOW_ORIGINS).strip() or "*"
         self.API_RATE_LIMIT_RPM = int(os.getenv("API_RATE_LIMIT_RPM", self.API_RATE_LIMIT_RPM))
         self.MAX_JOB_AGE_SECONDS = float(os.getenv("MAX_JOB_AGE_SECONDS", self.MAX_JOB_AGE_SECONDS))
+        self.LOG_FORMAT = (os.getenv("LOG_FORMAT", self.LOG_FORMAT).strip().lower()) or "text"
+        self.PREWARM_ON_STARTUP = os.getenv("PREWARM_ON_STARTUP", "false").lower() in ("true", "1", "yes")
+        self.CACHE_SEMANTIC_THRESHOLD = float(os.getenv("CACHE_SEMANTIC_THRESHOLD", self.CACHE_SEMANTIC_THRESHOLD))
         self.GROQ_API_KEY = os.getenv("GROQ_API_KEY", self.GROQ_API_KEY).strip()
         if not self.GROQ_API_KEY:
             try:
@@ -152,6 +158,8 @@ class Settings:
             raise ValueError("API_RATE_LIMIT_RPM cannot be negative.")
         if self.MAX_JOB_AGE_SECONDS < 0:
             raise ValueError("MAX_JOB_AGE_SECONDS cannot be negative.")
+        if not (0.0 <= self.CACHE_SEMANTIC_THRESHOLD <= 1.0):
+            raise ValueError("CACHE_SEMANTIC_THRESHOLD must be between 0.0 and 1.0.")
 
     @property
     def active_model_name(self) -> str:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.config import settings
 from src.security import check_prompt_security
@@ -26,6 +26,16 @@ class Message(BaseModel):
 
 
 class QueryRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "question": "What was the total revenue recorded in Q4 2025?",
+                "document_path": "data/financial_report.pdf",
+                "chat_history": [],
+            }
+        }
+    )
+
     question: str = Field(..., description="User query about the document")
     doc_id: str | None = Field(None, description="Document ID returned during upload")
     document_path: str | None = Field(None, description="Path or filename inside data/")
@@ -65,6 +75,14 @@ class QueryResponse(BaseModel):
 
 
 class WorkspaceRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "document_paths": ["financial_report.pdf", "notes.md"],
+            }
+        }
+    )
+
     document_paths: list[str] = Field(
         ...,
         min_length=1,
@@ -91,6 +109,7 @@ class DocumentEvictionResponse(BaseModel):
     doc_id: str
     evicted: bool
     detail: str
+    purge_details: dict[str, int] = Field(default_factory=dict)
 
 
 class JobDeletionResponse(BaseModel):
@@ -120,6 +139,19 @@ class ModelTargetRequest(BaseModel):
 
 
 class CompareRequest(BaseModel):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "question": "Summarize the operational risks for FY2026.",
+                "document_path": "data/financial_report.pdf",
+                "targets": [
+                    {"label": "Groq", "provider": "groq", "model": "llama-3.1-8b-instant"},
+                    {"label": "Ollama", "provider": "ollama", "model": "llama3.2"},
+                ],
+            }
+        }
+    )
+
     question: str = Field(..., description="User query to evaluate side-by-side")
     doc_id: str | None = None
     document_path: str | None = None

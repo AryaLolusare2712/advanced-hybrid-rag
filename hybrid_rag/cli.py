@@ -156,6 +156,82 @@ def _cmd_eval(eval_args: Sequence[str]) -> int:
     return 0
 
 
+def _check_dir_writable(path_str: str) -> bool:
+    target = Path(path_str)
+    if target.is_dir():
+        return os.access(target, os.R_OK | os.W_OK)
+    parent = target.resolve().parent
+    return parent.is_dir() and os.access(parent, os.W_OK)
+
+
+def _cmd_health(args: argparse.Namespace) -> int:
+    from src.config import settings
+
+    provider = (settings.LLM_PROVIDER or "groq").strip().lower()
+    provider_ok = settings.is_provider_configured()
+    chroma_ok = _check_dir_writable(settings.CHROMA_DB_DIR)
+    env_present = Path(".env").is_file()
+
+    endpoint_reachable: bool | None = None
+    if provider in ("ollama", "openai_compatible"):
+        import httpx
+
+        base = (settings.LLM_BASE_URL or ("http://localhost:11434/v1" if provider == "ollama" else "")).rstrip("/")
+        if base:
+            try:
+                resp = httpx.get(f"{base}/models", timeout=2.5)
+                endpoint_reachable = resp.status_code < 500
+            except Exception:
+                endpoint_reachable = False
+
+    healthy = bool(provider_ok and chroma_ok)
+    payload = {
+        "status": "ready" if healthy else "not_ready",
+        "version": __version__,
+        "provider": provider,
+        "provider_configured": provider_ok,
+        "model": settings.active_model_name,
+        "embedding_model": settings.EMBEDDING_MODEL,
+        "chroma_db_dir": settings.CHROMA_DB_DIR,
+        "chroma_writable": chroma_ok,
+        "auth_enabled": bool(settings.API_AUTH_TOKEN),
+        "env_file_present": env_present,
+        "endpoint_reachable": endpoint_reachable,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"status: {payload['status']} (v{__version__})")
+        print(f"provider: {provider} | model: {payload['model']} | configured: {provider_ok}")
+        print(f"embedding_model: {payload['embedding_model']}")
+        print(f"chroma_db_dir: {payload['chroma_db_dir']} (writable: {chroma_ok})")
+        print(f"api_auth_enabled: {payload['auth_enabled']} | env_file: {env_present}")
+        if endpoint_reachable is not None:
+            print(f"endpoint_reachable: {endpoint_reachable}")
+    return 0 if healthy else 1
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    from src.pipeline import RAGPipeline
+
+    doc_targets = [os.path.abspath(p) for p in args.documents]
+    pipeline = RAGPipeline(doc_targets[0] if len(doc_targets) == 1 else doc_targets)
+    summary = {
+        "doc_id": pipeline.doc_id,
+        "documents": [os.path.basename(p) for p in doc_targets],
+        "pages": pipeline.metrics.get("document_pages", 0),
+        "chunks": pipeline.metrics.get("chunks_created", 0),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Indexed {len(doc_targets)} file(s) -> doc_id={summary['doc_id']} "
+            f"({summary['pages']} pages, {summary['chunks']} chunks)"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hybrid-rag",
@@ -191,6 +267,15 @@ def build_parser() -> argparse.ArgumentParser:
     query_p.set_defaults(handler=_cmd_query)
 
     sub.add_parser("eval", help="Run retrieval & faithfulness evaluation (delegates to src.evaluate)")
+
+    health_p = sub.add_parser("health", help="Verify local storage, LLM configuration, and endpoint readiness")
+    health_p.add_argument("--json", action="store_true", help="Output structured JSON diagnostics")
+    health_p.set_defaults(handler=_cmd_health)
+
+    ingest_p = sub.add_parser("ingest", help="Pre-index document(s) into ChromaDB, BM25, and chunk caches")
+    ingest_p.add_argument("documents", nargs="+", help="One or more supported document paths")
+    ingest_p.add_argument("--json", action="store_true", help="Output structured JSON ingestion summary")
+    ingest_p.set_defaults(handler=_cmd_ingest)
 
     ver_p = sub.add_parser("version", help="Print installed version")
     ver_p.set_defaults(handler=lambda _args: (print(f"advanced-hybrid-rag {__version__}"), 0)[1])

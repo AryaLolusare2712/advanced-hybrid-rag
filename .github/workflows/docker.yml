@@ -29,6 +29,8 @@ on:
 permissions:
   contents: read
   packages: write
+  id-token: write
+  attestations: write
 
 jobs:
   docker:
@@ -63,11 +65,20 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Build and optionally push Docker image
+        id: docker-build
         uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' && github.repository_owner == 'ShashankS1011' }}
           tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Attest GHCR container provenance
+        if: github.event_name != 'pull_request' && github.repository_owner == 'ShashankS1011'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/shashanks1011/advanced-hybrid-rag
+          subject-digest: ${{ steps.docker-build.outputs.digest }}
+          push-to-registry: true
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

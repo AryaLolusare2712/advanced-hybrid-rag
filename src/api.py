@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -17,6 +18,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
+from hybrid_rag import __version__ as APP_VERSION
 from src.api_jobs import (
     _INGEST_JOBS,
     build_document_info,
@@ -65,8 +67,11 @@ from src.api_security import (
     verify_api_auth,
 )
 from src.config import settings
+from src.logging_utils import configure_logging
 from src.pipeline import RAGPipeline, verify_answer_citations
+from src.retriever import HybridRetrieverBuilder, purge_collection_artifacts
 
+configure_logging(settings.LOG_FORMAT)
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -90,11 +95,45 @@ __all__ = [
     "get_safe_data_path",
 ]
 
+
+def _prewarm_on_startup() -> None:
+    """Optionally pre-loads shared embeddings and rehydrates registered workspaces at server startup."""
+    try:
+        HybridRetrieverBuilder._get_or_create_embeddings()
+    except Exception as exc:
+        logger.debug("Skipping startup embedding prewarm: %s", exc)
+    try:
+        registry = read_registry_unlocked(_REGISTRY_FILE)
+        for doc_id in list(registry.keys()):
+            if doc_id not in _PIPELINE_REGISTRY:
+                _restore_persisted_pipeline(doc_id)
+    except Exception as exc:
+        logger.debug("Skipping startup workspace rehydration: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if settings.PREWARM_ON_STARTUP:
+        await run_in_threadpool(_prewarm_on_startup)
+    yield
+
+
+_OPENAPI_TAGS = [
+    {"name": "Operations", "description": "Health probes, runtime metrics, and query cache control."},
+    {
+        "name": "Ingestion & Workspaces",
+        "description": "Upload documents, manage multi-document workspaces, async jobs, and evict stored indexes.",
+    },
+    {"name": "Retrieval & Q&A", "description": "Grounded synchronous Q&A, SSE token streaming, and model comparison."},
+]
+
 app = FastAPI(
     title="Advanced Production Hybrid RAG Engine API",
     description="Open-source REST & SSE Streaming API for document-grounded hybrid Q&A.",
-    version="1.4.1",
+    version=APP_VERSION,
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
+    openapi_tags=_OPENAPI_TAGS,
+    lifespan=lifespan,
 )
 
 _allowed_origins = [o.strip() for o in settings.CORS_ALLOW_ORIGINS.split(",") if o.strip()] or ["*"]
@@ -203,10 +242,24 @@ async def request_timing_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     if request.url.path in {"/query", "/stream", "/compare"} or request.url.path.startswith("/documents"):
         response.headers["Cache-Control"] = "no-store"
+    logger.info(
+        "%s %s -> %s (%.2fms)",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed_ms,
+        extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": response.status_code,
+            "elapsed_ms": round(elapsed_ms, 2),
+        },
+    )
     return response
 
 
-@app.get("/health")
+@app.get("/health", tags=["Operations"])
 def healthcheck():
     with _PIPELINE_LOCK:
         loaded_count = len(_PIPELINE_REGISTRY)
@@ -239,13 +292,15 @@ def _check_chroma_ready() -> tuple[bool, str]:
     return False, "ChromaDB parent directory is not writable"
 
 
-@app.get("/health/liveness")
+@app.get("/health/liveness", tags=["Operations"])
 def liveness_check():
     """Lightweight liveness probe confirming the API process is responsive."""
     return {"status": "ok"}
 
 
-@app.get("/health/readiness")
+@app.get(
+    "/health/readiness", tags=["Operations"], responses={503: {"description": "Storage or LLM provider not ready"}}
+)
 def readiness_check():
     """Readiness probe verifying ChromaDB storage accessibility and LLM provider configuration."""
     chroma_ok, chroma_detail = _check_chroma_ready()
@@ -267,7 +322,7 @@ def _record_query_metric(elapsed_ms: float, cached: bool) -> None:
     record_query_metric(elapsed_ms, cached, metrics=_API_METRICS)
 
 
-@app.get("/metrics", dependencies=[Depends(verify_api_auth)])
+@app.get("/metrics", tags=["Operations"], dependencies=[Depends(verify_api_auth)])
 def get_metrics(request: Request, format: Optional[str] = Query(default=None)):
     with _PIPELINE_LOCK:
         loaded_count = len(_PIPELINE_REGISTRY)
@@ -285,14 +340,25 @@ def get_metrics(request: Request, format: Optional[str] = Query(default=None)):
     return snapshot
 
 
-@app.get("/documents", response_model=list[DocumentInfo], dependencies=[Depends(verify_api_auth)])
+@app.get(
+    "/documents",
+    response_model=list[DocumentInfo],
+    tags=["Ingestion & Workspaces"],
+    dependencies=[Depends(verify_api_auth)],
+)
 def list_documents():
     with _PIPELINE_LOCK:
         items = list(_PIPELINE_REGISTRY.items())
     return [build_document_info(doc_id, pipe) for doc_id, pipe in items]
 
 
-@app.get("/documents/{doc_id}", response_model=DocumentInfo, dependencies=[Depends(verify_api_auth)])
+@app.get(
+    "/documents/{doc_id}",
+    response_model=DocumentInfo,
+    tags=["Ingestion & Workspaces"],
+    responses={404: {"description": "Document not found"}},
+    dependencies=[Depends(verify_api_auth)],
+)
 def get_document(doc_id: str):
     with _PIPELINE_LOCK:
         pipe = _PIPELINE_REGISTRY.get(doc_id)
@@ -309,6 +375,8 @@ def get_document(doc_id: str):
 @app.post(
     "/documents/workspace",
     response_model=DocumentInfo,
+    tags=["Ingestion & Workspaces"],
+    responses={400: {"description": "Invalid document path"}, 429: {"description": "Rate limit exceeded"}},
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 def create_workspace(req: WorkspaceRequest):
@@ -325,7 +393,9 @@ def create_workspace(req: WorkspaceRequest):
     return build_document_info(pipeline.doc_id, pipeline)
 
 
-@app.post("/cache/clear", response_model=CacheClearResponse, dependencies=[Depends(verify_api_auth)])
+@app.post(
+    "/cache/clear", response_model=CacheClearResponse, tags=["Operations"], dependencies=[Depends(verify_api_auth)]
+)
 def clear_query_cache():
     before_stats = RAGPipeline._shared_cache.stats()
     entries = int(before_stats.get("size", 0))
@@ -336,6 +406,8 @@ def clear_query_cache():
 @app.delete(
     "/documents/{doc_id}",
     response_model=DocumentEvictionResponse,
+    tags=["Ingestion & Workspaces"],
+    responses={404: {"description": "Document not found"}},
     dependencies=[Depends(verify_api_auth)],
 )
 def delete_document(doc_id: str):
@@ -343,7 +415,9 @@ def delete_document(doc_id: str):
         in_memory = _PIPELINE_REGISTRY.pop(doc_id, None) is not None
     on_disk = _remove_persisted_registry_entry(doc_id)
     RAGPipeline._shared_cache.evict_doc(doc_id)
-    if not in_memory and not on_disk:
+    purge_details = purge_collection_artifacts(doc_id, settings.CHROMA_DB_DIR, settings.CHROMA_COLLECTION_NAME)
+    had_artifacts = any(v > 0 for v in purge_details.values())
+    if not in_memory and not on_disk and not had_artifacts:
         raise HTTPException(
             status_code=404,
             detail=f"Document '{doc_id}' not found in pipeline registry.",
@@ -351,13 +425,16 @@ def delete_document(doc_id: str):
     return DocumentEvictionResponse(
         doc_id=doc_id,
         evicted=True,
-        detail=f"Document '{doc_id}' evicted from pipeline registry.",
+        detail=f"Document '{doc_id}' evicted from pipeline registry and disk caches.",
+        purge_details=purge_details,
     )
 
 
 @app.post(
     "/upload",
     response_model=DocumentInfo,
+    tags=["Ingestion & Workspaces"],
+    responses={400: {"description": "Unsupported file"}, 413: {"description": "Upload exceeds 50MB"}},
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def upload_document(file: UploadFile = File(...)):
@@ -385,6 +462,7 @@ async def upload_document(file: UploadFile = File(...)):
     "/upload/async",
     status_code=202,
     response_model=IngestionJobInfo,
+    tags=["Ingestion & Workspaces"],
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def upload_document_async(file: UploadFile = File(...)):
@@ -411,6 +489,7 @@ async def upload_document_async(file: UploadFile = File(...)):
     "/documents/workspace/async",
     status_code=202,
     response_model=IngestionJobInfo,
+    tags=["Ingestion & Workspaces"],
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def create_workspace_async(req: WorkspaceRequest):
@@ -428,12 +507,23 @@ async def create_workspace_async(req: WorkspaceRequest):
     return IngestionJobInfo(**job)
 
 
-@app.get("/jobs", response_model=list[IngestionJobInfo], dependencies=[Depends(verify_api_auth)])
+@app.get(
+    "/jobs",
+    response_model=list[IngestionJobInfo],
+    tags=["Ingestion & Workspaces"],
+    dependencies=[Depends(verify_api_auth)],
+)
 def list_ingestion_jobs():
     return list_jobs_snapshot()
 
 
-@app.get("/jobs/{job_id}", response_model=IngestionJobInfo, dependencies=[Depends(verify_api_auth)])
+@app.get(
+    "/jobs/{job_id}",
+    response_model=IngestionJobInfo,
+    tags=["Ingestion & Workspaces"],
+    responses={404: {"description": "Job not found"}},
+    dependencies=[Depends(verify_api_auth)],
+)
 def get_ingestion_job(job_id: str):
     job = get_job_snapshot(job_id)
     if job is None:
@@ -441,7 +531,13 @@ def get_ingestion_job(job_id: str):
     return job
 
 
-@app.delete("/jobs/{job_id}", response_model=JobDeletionResponse, dependencies=[Depends(verify_api_auth)])
+@app.delete(
+    "/jobs/{job_id}",
+    response_model=JobDeletionResponse,
+    tags=["Ingestion & Workspaces"],
+    responses={404: {"description": "Job not found"}, 409: {"description": "Job is still active"}},
+    dependencies=[Depends(verify_api_auth)],
+)
 def delete_ingestion_job(job_id: str):
     deleted, status = delete_job(job_id)
     if status is None:
@@ -498,6 +594,12 @@ def _run_scoped_query_sync(
 @app.post(
     "/query",
     response_model=QueryResponse,
+    tags=["Retrieval & Q&A"],
+    responses={
+        400: {"description": "Invalid query or document"},
+        429: {"description": "Rate limit exceeded"},
+        502: {"description": "LLM upstream failure"},
+    },
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def query_document(req: QueryRequest):
@@ -534,6 +636,8 @@ async def query_document(req: QueryRequest):
 @app.post(
     "/compare",
     response_model=CompareResponse,
+    tags=["Retrieval & Q&A"],
+    responses={400: {"description": "Invalid request"}, 502: {"description": "Comparison failure"}},
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def compare_document_models(req: CompareRequest):
@@ -594,6 +698,8 @@ async def compare_document_models(req: CompareRequest):
 
 @app.post(
     "/stream",
+    tags=["Retrieval & Q&A"],
+    responses={400: {"description": "Invalid query or document"}, 502: {"description": "Retrieval failure"}},
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
 async def stream_document_query(req: QueryRequest):

@@ -287,3 +287,32 @@ def test_delete_job_and_ttl_pruning():
 
     missing = client.delete("/jobs/job_recent_done")
     assert missing.status_code == 404
+
+
+def test_cli_health_and_ingest_commands(capsys, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, patch
+
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "CHROMA_DB_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_1234567890")
+    assert cli.main(["health", "--json"]) == 0
+    healthy_out = capsys.readouterr().out
+    assert '"status": "ready"' in healthy_out
+    assert "gsk_test" not in healthy_out
+
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
+    assert cli.main(["health"]) == 1
+    unhealthy_out = capsys.readouterr().out
+    assert "not_ready" in unhealthy_out
+
+    note = tmp_path / "sample.txt"
+    note.write_text("Acme financial note", encoding="utf-8")
+    fake_pipe = object.__new__(RAGPipeline)
+    fake_pipe.doc_id = "ingest_cli_1"
+    fake_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    with patch("src.pipeline.RAGPipeline", MagicMock(return_value=fake_pipe)):
+        assert cli.main(["ingest", str(note), "--json"]) == 0
+        ingest_out = capsys.readouterr().out
+        assert "ingest_cli_1" in ingest_out

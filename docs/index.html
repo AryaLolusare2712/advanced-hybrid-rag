@@ -122,6 +122,8 @@
         <a href="#architecture">Architecture</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="api.html">REST &amp; SSE API</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://github.com/ShashankS1011/advanced-hybrid-rag/blob/main/docs/blog_hybrid_rag_benchmark.md">Engineering Notes</a>
         <a href="https://github.com/ShashankS1011/advanced-hybrid-rag">GitHub</a>
       </div>
     </nav>
@@ -131,7 +133,7 @@
     <section class="hero">
       <h1>Explainable Hybrid RAG for Complex Documents</h1>
       <p>
-        Open-source Python RAG engine combining layout-aware ingestion across 9 file formats, SHA-256 isolated
+        Open-source Python RAG engine combining layout-aware ingestion across 11 document formats (PDF, Office, tabular, JSON, Markdown, and stdlib HTML), SHA-256 isolated
         ChromaDB collections, adaptive BM25 + dense fusion, FlashRank cross-encoder reranking, citation verification,
         and Groq/Ollama streaming.
       </p>
@@ -175,9 +177,10 @@ from hybrid_rag import RAGPipeline
 pipe = RAGPipeline("data/financial_report.pdf")
 res = pipe.generate_answer("What was Q4 2025 revenue?")
 
-# 3. Prebuilt GHCR image (Linux/macOS/Windows)
+# 3. Prebuilt GHCR image or zero-key offline Ollama Compose stack
 docker pull ghcr.io/shashanks1011/advanced-hybrid-rag:latest
-docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest</code></pre>
+docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest
+LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile ollama up</code></pre>
     </section>
 
     <section id="architecture">
@@ -242,7 +245,7 @@ docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-ra
   </main>
 
   <footer>
-    Advanced Production Hybrid RAG Engine &middot; MIT License &middot; <a href="https://github.com/ShashankS1011/advanced-hybrid-rag">Repository</a>
+    Advanced Production Hybrid RAG Engine &middot; MIT License &middot; <a href="llms.txt">llms.txt</a> &middot; <a href="https://github.com/ShashankS1011/advanced-hybrid-rag">Repository</a>
   </footer>
 </body>
 </html>
