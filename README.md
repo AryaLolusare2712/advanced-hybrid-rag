@@ -5,6 +5,7 @@
 [![Lint & Quality](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/lint.yml/badge.svg)](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/lint.yml)
 [![Docker Build](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml/badge.svg)](https://github.com/ShashankS1011/advanced-hybrid-rag/actions/workflows/docker.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![PyPI version](https://img.shields.io/pypi/v/advanced-hybrid-rag.svg)](https://pypi.org/project/advanced-hybrid-rag/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb)
@@ -98,7 +99,7 @@ Set `GROQ_API_KEY` in `.env` (see [`.env.example`](.env.example) for all retriev
 
 **1. CLI & Python SDK (`hybrid_rag`)**
 ```bash
-pip install -e .
+pip install advanced-hybrid-rag
 hybrid-rag ui                  # Launch Streamlit UI (:8501)
 hybrid-rag serve               # Launch FastAPI server (:8000)
 hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?"
