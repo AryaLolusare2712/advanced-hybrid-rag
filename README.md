@@ -7,6 +7,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PyPI version](https://img.shields.io/pypi/v/advanced-hybrid-rag)](https://pypi.org/project/advanced-hybrid-rag/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Contributors](https://img.shields.io/github/contributors/ShashankS1011/advanced-hybrid-rag?color=10b981)](https://github.com/ShashankS1011/advanced-hybrid-rag/graphs/contributors)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb)
 
@@ -306,6 +307,14 @@ Read the architecture & reproducible retrieval notes in [`docs/blog_hybrid_rag_b
 ├── requirements.txt          # Runtime dependencies
 └── SECURITY.md               # Vulnerability disclosure policy
 ```
+
+---
+
+## Contributors
+
+Thanks to everyone who has contributed code, benchmarks, security hardening, and documentation to **Advanced Production Hybrid RAG Engine**:
+
+[![Contributors](https://contrib.rocks/image?repo=ShashankS1011/advanced-hybrid-rag)](https://github.com/ShashankS1011/advanced-hybrid-rag/graphs/contributors)
 
 ---
 
