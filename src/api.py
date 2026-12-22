@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -137,14 +137,45 @@ def _restore_persisted_pipeline(doc_id: str) -> RAGPipeline | None:
 _RATE_LOCK = threading.Lock()
 _REQUEST_WINDOWS: dict[str, list[float]] = defaultdict(list)
 
+_QUERY_LATENCY_BUCKETS_MS: tuple[float, ...] = (
+    10.0,
+    25.0,
+    50.0,
+    100.0,
+    250.0,
+    500.0,
+    1000.0,
+    2500.0,
+    5000.0,
+    10000.0,
+)
+_QUERY_LATENCY_WINDOW_SIZE = 1000
+
 _METRICS_LOCK = threading.Lock()
-_API_METRICS = {
+_API_METRICS: dict[str, Any] = {
     "total_requests": 0,
     "total_queries": 0,
     "cache_hits": 0,
     "total_uploads": 0,
     "query_latency_sum_ms": 0.0,
+    "query_latencies_ms": deque(maxlen=_QUERY_LATENCY_WINDOW_SIZE),
+    "query_latency_bucket_counts": [0 for _ in _QUERY_LATENCY_BUCKETS_MS],
 }
+
+
+def _compute_percentile(sorted_values: list[float], percentile: float) -> float:
+    """Compute a percentile (0-100) via linear interpolation over sorted latency samples."""
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return round(sorted_values[0], 2)
+    rank = (percentile / 100.0) * (n - 1)
+    lower = int(rank)
+    upper = min(lower + 1, n - 1)
+    weight = rank - lower
+    value = sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+    return round(value, 2)
 
 
 @app.middleware("http")
@@ -387,10 +418,29 @@ def _format_prometheus_metrics(snapshot: dict[str, Any]) -> str:
         "# HELP rag_api_avg_query_latency_ms Average query latency in milliseconds.",
         "# TYPE rag_api_avg_query_latency_ms gauge",
         f"rag_api_avg_query_latency_ms {snapshot['avg_query_latency_ms']}",
-        "# HELP rag_api_loaded_documents Number of currently loaded document pipelines.",
-        "# TYPE rag_api_loaded_documents gauge",
-        f"rag_api_loaded_documents {snapshot['loaded_documents']}",
+        "# HELP rag_api_query_latency_ms Query latency summary quantiles in milliseconds.",
+        "# TYPE rag_api_query_latency_ms summary",
+        f'rag_api_query_latency_ms{{quantile="0.5"}} {snapshot["query_latency_p50_ms"]}',
+        f'rag_api_query_latency_ms{{quantile="0.9"}} {snapshot["query_latency_p90_ms"]}',
+        f'rag_api_query_latency_ms{{quantile="0.99"}} {snapshot["query_latency_p99_ms"]}',
+        f"rag_api_query_latency_ms_sum {snapshot['query_latency_sum_ms']}",
+        f"rag_api_query_latency_ms_count {snapshot['total_queries']}",
+        "# HELP rag_api_query_duration_ms Query duration histogram in milliseconds.",
+        "# TYPE rag_api_query_duration_ms histogram",
     ]
+    for bound, count in zip(_QUERY_LATENCY_BUCKETS_MS, snapshot["query_latency_histogram_buckets"]):
+        bound_label = int(bound) if float(bound).is_integer() else bound
+        lines.append(f'rag_api_query_duration_ms_bucket{{le="{bound_label}"}} {count}')
+    lines.extend(
+        [
+            f'rag_api_query_duration_ms_bucket{{le="+Inf"}} {snapshot["total_queries"]}',
+            f"rag_api_query_duration_ms_sum {snapshot['query_latency_sum_ms']}",
+            f"rag_api_query_duration_ms_count {snapshot['total_queries']}",
+            "# HELP rag_api_loaded_documents Number of currently loaded document pipelines.",
+            "# TYPE rag_api_loaded_documents gauge",
+            f"rag_api_loaded_documents {snapshot['loaded_documents']}",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -400,7 +450,13 @@ def get_metrics(request: Request, format: Optional[str] = Query(default=None)):
         loaded_count = len(_PIPELINE_REGISTRY)
     with _METRICS_LOCK:
         total_q = _API_METRICS["total_queries"]
+        latency_sum_ms = round(_API_METRICS["query_latency_sum_ms"], 2)
         avg_ms = round(_API_METRICS["query_latency_sum_ms"] / total_q, 2) if total_q else 0.0
+        sorted_latencies = sorted(_API_METRICS["query_latencies_ms"])
+        p50_ms = _compute_percentile(sorted_latencies, 50.0)
+        p90_ms = _compute_percentile(sorted_latencies, 90.0)
+        p99_ms = _compute_percentile(sorted_latencies, 99.0)
+        bucket_counts = list(_API_METRICS["query_latency_bucket_counts"])
         snapshot = {
             "total_requests": _API_METRICS["total_requests"],
             "total_queries": total_q,
@@ -408,6 +464,12 @@ def get_metrics(request: Request, format: Optional[str] = Query(default=None)):
             "cache_hit_rate": round(_API_METRICS["cache_hits"] / total_q, 4) if total_q else 0.0,
             "total_uploads": _API_METRICS["total_uploads"],
             "avg_query_latency_ms": avg_ms,
+            "query_latency_sum_ms": latency_sum_ms,
+            "query_latency_p50_ms": p50_ms,
+            "query_latency_p90_ms": p90_ms,
+            "query_latency_p99_ms": p99_ms,
+            "query_latency_percentiles_ms": {"p50": p50_ms, "p90": p90_ms, "p99": p99_ms},
+            "query_latency_histogram_buckets": bucket_counts,
             "loaded_documents": loaded_count,
             "cache_stats": RAGPipeline._shared_cache.stats(),
         }
@@ -565,9 +627,15 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 def _record_query_metric(elapsed_ms: float, cached: bool) -> None:
+    clamped_ms = max(0.0, float(elapsed_ms))
     with _METRICS_LOCK:
         _API_METRICS["total_queries"] += 1
-        _API_METRICS["query_latency_sum_ms"] += elapsed_ms
+        _API_METRICS["query_latency_sum_ms"] += clamped_ms
+        _API_METRICS["query_latencies_ms"].append(clamped_ms)
+        bucket_counts = _API_METRICS["query_latency_bucket_counts"]
+        for idx, bound in enumerate(_QUERY_LATENCY_BUCKETS_MS):
+            if clamped_ms <= bound:
+                bucket_counts[idx] += 1
         if cached:
             _API_METRICS["cache_hits"] += 1
 

@@ -435,3 +435,57 @@ def test_metrics_default_json_and_prometheus_format():
     assert override_resp.status_code == 200
     assert "application/json" in override_resp.headers["content-type"]
     assert "total_requests" in override_resp.json()
+
+
+def test_metrics_query_latency_percentiles_and_histogram(monkeypatch):
+    from collections import deque
+
+    import src.api as api_mod
+
+    fresh_metrics = {
+        "total_requests": 0,
+        "total_queries": 0,
+        "cache_hits": 0,
+        "total_uploads": 0,
+        "query_latency_sum_ms": 0.0,
+        "query_latencies_ms": deque(maxlen=api_mod._QUERY_LATENCY_WINDOW_SIZE),
+        "query_latency_bucket_counts": [0 for _ in api_mod._QUERY_LATENCY_BUCKETS_MS],
+    }
+    monkeypatch.setattr(api_mod, "_API_METRICS", fresh_metrics)
+
+    empty_json = client.get("/metrics").json()
+    assert empty_json["query_latency_p50_ms"] == 0.0
+    assert empty_json["query_latency_p90_ms"] == 0.0
+    assert empty_json["query_latency_p99_ms"] == 0.0
+    assert empty_json["query_latency_percentiles_ms"] == {"p50": 0.0, "p90": 0.0, "p99": 0.0}
+
+    for sample_ms in (10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 1000.0):
+        api_mod._record_query_metric(sample_ms, cached=False)
+
+    json_payload = client.get("/metrics").json()
+    assert json_payload["total_queries"] == 10
+    assert json_payload["query_latency_p50_ms"] == 55.0
+    assert json_payload["query_latency_p90_ms"] == 181.0
+    assert json_payload["query_latency_p99_ms"] == 918.1
+    assert json_payload["query_latency_percentiles_ms"] == {
+        "p50": 55.0,
+        "p90": 181.0,
+        "p99": 918.1,
+    }
+
+    prom_text = client.get("/metrics?format=prometheus").text
+    for expected_line in (
+        "# TYPE rag_api_query_latency_ms summary",
+        'rag_api_query_latency_ms{quantile="0.5"} 55.0',
+        'rag_api_query_latency_ms{quantile="0.9"} 181.0',
+        'rag_api_query_latency_ms{quantile="0.99"} 918.1',
+        "rag_api_query_latency_ms_count 10",
+        "# TYPE rag_api_query_duration_ms histogram",
+        'rag_api_query_duration_ms_bucket{le="10"} 1',
+        'rag_api_query_duration_ms_bucket{le="50"} 5',
+        'rag_api_query_duration_ms_bucket{le="100"} 9',
+        'rag_api_query_duration_ms_bucket{le="1000"} 10',
+        'rag_api_query_duration_ms_bucket{le="+Inf"} 10',
+        "rag_api_query_duration_ms_count 10",
+    ):
+        assert expected_line in prom_text
