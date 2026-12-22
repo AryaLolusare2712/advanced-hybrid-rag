@@ -254,3 +254,46 @@ def test_hybrid_retriever_adapter_filters_by_similarity_threshold():
     filtered = adapter.invoke("revenue")
     assert len(filtered) == 1
     assert filtered[0].page_content == "Revenue was $12.5M."
+
+
+def test_pluggable_vector_and_reranker_backends_and_pdf_png_preview():
+    from unittest.mock import MagicMock
+
+    from langchain_core.documents import Document
+
+    from src.ingest import IngestionError, render_pdf_page_png
+    from src.retriever import (
+        HybridRetrieverBuilder,
+        NoOpRerankerBackend,
+        RerankerBackend,
+        VectorBackend,
+        register_reranker_backend,
+        register_vector_backend,
+    )
+
+    class _FakeVectorBackend:
+        def as_retriever(self, documents, collection_name, embeddings, k):
+            ret = MagicMock()
+            ret.invoke.return_value = list(documents)[:k]
+            return ret
+
+    backend = _FakeVectorBackend()
+    noop = NoOpRerankerBackend()
+    assert isinstance(backend, VectorBackend)
+    assert isinstance(noop, RerankerBackend)
+
+    register_vector_backend("fake_vec", lambda: backend)
+    register_reranker_backend("custom_noop", lambda: noop)
+
+    docs = [Document(page_content="Revenue was $12.5M.", metadata={"doc_id": "d1", "page_number": 1})]
+    from unittest.mock import patch
+
+    with patch.object(HybridRetrieverBuilder, "_get_or_create_embeddings", return_value=MagicMock()):
+        builder = HybridRetrieverBuilder(docs, vector_backend=backend, reranker_backend=noop)
+        assert builder._build_dense_retriever().invoke("rev") == docs
+
+    png_bytes = render_pdf_page_png("data/financial_report.pdf", 1, dpi=100)
+    assert png_bytes.startswith(b"\x89PNG")
+
+    with pytest.raises(IngestionError, match="out of bounds"):
+        render_pdf_page_png("data/financial_report.pdf", 99)

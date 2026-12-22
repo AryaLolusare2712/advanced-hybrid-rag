@@ -16,7 +16,7 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from hybrid_rag import __version__ as APP_VERSION
 from src.api_jobs import (
@@ -67,6 +67,7 @@ from src.api_security import (
     verify_api_auth,
 )
 from src.config import settings
+from src.ingest import render_pdf_page_png
 from src.logging_utils import configure_logging
 from src.pipeline import RAGPipeline, verify_answer_citations
 from src.retriever import HybridRetrieverBuilder, purge_collection_artifacts
@@ -370,6 +371,54 @@ def get_document(doc_id: str):
             detail=f"Document '{doc_id}' not found in pipeline registry.",
         )
     return build_document_info(doc_id, pipe)
+
+
+@app.get(
+    "/documents/{doc_id}/pages/{page_number}.png",
+    tags=["Ingestion & Workspaces"],
+    responses={
+        200: {"content": {"image/png": {}}, "description": "Rendered PNG preview of the requested PDF page"},
+        400: {"description": "Invalid page number or non-PDF document"},
+        404: {"description": "Document or source file not found"},
+    },
+    dependencies=[Depends(verify_api_auth)],
+)
+async def get_document_page_preview(
+    doc_id: str,
+    page_number: int,
+    file: Optional[str] = Query(default=None, description="Optional source filename in multi-file workspaces"),
+    dpi: int = Query(default=150, ge=72, le=240, description="Render resolution in DPI (72-240)"),
+):
+    with _PIPELINE_LOCK:
+        pipe = _PIPELINE_REGISTRY.get(doc_id)
+    if pipe is None:
+        pipe = await run_in_threadpool(_restore_persisted_pipeline, doc_id)
+    if pipe is None:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found in pipeline registry.")
+
+    candidate_paths = list(getattr(pipe, "document_paths", None) or [getattr(pipe, "document_path", "")])
+    selected_path: str | None = None
+    if file:
+        target_name = os.path.basename(file.strip())
+        selected_path = next((p for p in candidate_paths if os.path.basename(p) == target_name), None)
+        if selected_path is None:
+            raise HTTPException(status_code=404, detail=f"Source file '{target_name}' not found in workspace.")
+    else:
+        selected_path = next(
+            (p for p in candidate_paths if p.lower().endswith(".pdf")), candidate_paths[0] if candidate_paths else None
+        )
+
+    if not selected_path:
+        raise HTTPException(status_code=404, detail=f"No backing document file recorded for '{doc_id}'.")
+
+    try:
+        png_bytes = await run_in_threadpool(render_pdf_page_png, selected_path, page_number, dpi)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Backing document file is no longer available on disk.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 @app.post(

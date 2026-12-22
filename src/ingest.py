@@ -215,6 +215,33 @@ def compute_file_hash(file_path: str | os.PathLike[str]) -> str:
     return hasher.hexdigest()[:16]
 
 
+def render_pdf_page_png(file_path: str | os.PathLike[str], page_number: int, dpi: int = 150) -> bytes:
+    """Renders a 1-indexed PDF page to PNG bytes using PyMuPDF for visual citation inspection."""
+    import pymupdf as fitz
+
+    resolved_path = os.path.normpath(str(file_path))
+    path = Path(resolved_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"File not found: {path}")
+    if path.suffix.lower() != ".pdf":
+        raise IngestionError(f"Page rendering is only supported for PDF files, got: {path.suffix or path.name}")
+
+    page_num = int(page_number)
+    if page_num < 1:
+        raise IngestionError("page_number must be 1 or greater.")
+
+    clamped_dpi = max(72, min(240, int(dpi)))
+    pdf = fitz.open(resolved_path)
+    try:
+        if page_num > pdf.page_count:
+            raise IngestionError(f"Page {page_num} out of bounds for '{path.name}' ({pdf.page_count} pages).")
+        page = pdf[page_num - 1]
+        pix = page.get_pixmap(dpi=clamped_dpi)
+        return pix.tobytes("png")
+    finally:
+        pdf.close()
+
+
 def _format_json_record(record: Any) -> str:
     """Renders one decoded JSON value as indented ``key: value`` lines for retrieval."""
     if not isinstance(record, dict):

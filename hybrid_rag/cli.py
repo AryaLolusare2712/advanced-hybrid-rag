@@ -242,6 +242,15 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from hybrid_rag.mcp_server import HybridRAGMCPServer
+
+    doc_targets = [os.path.abspath(p) for p in args.documents] if args.documents else ["data/financial_report.pdf"]
+    server = HybridRAGMCPServer(doc_targets)
+    server.serve_stdio()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hybrid-rag",
@@ -287,6 +296,14 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_p.add_argument("documents", nargs="+", help="One or more supported document paths")
     ingest_p.add_argument("--json", action="store_true", help="Output structured JSON ingestion summary")
     ingest_p.set_defaults(handler=_cmd_ingest)
+
+    mcp_p = sub.add_parser("mcp", help="Run a Model Context Protocol (MCP) stdio server for the workspace")
+    mcp_p.add_argument(
+        "documents",
+        nargs="*",
+        help="Optional document paths to preload (default: data/financial_report.pdf)",
+    )
+    mcp_p.set_defaults(handler=_cmd_mcp)
 
     ver_p = sub.add_parser("version", help="Print installed version")
     ver_p.set_defaults(handler=lambda _args: (print(f"advanced-hybrid-rag {__version__}"), 0)[1])

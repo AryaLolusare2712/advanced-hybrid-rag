@@ -59,6 +59,7 @@ all = [
 ]
 dev = [
     "pytest>=9.2.0",
+    "pytest-cov>=5.0.0",
     "reportlab>=5.1.0",
     "fastapi>=0.162.0",
     "uvicorn>=0.58.0",
@@ -85,6 +86,14 @@ testpaths = ["tests"]
 norecursedirs = [".venv", "venv", "chroma_db", ".git", "__pycache__", "data", "build", "dist"]
 python_files = ["test_*.py"]
 addopts = "-ra -q --ignore=venv --ignore=.venv"
+
+[tool.coverage.run]
+source = ["src", "hybrid_rag"]
+omit = ["src/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
 
 [tool.ruff]
 line-length = 120

@@ -47,9 +47,10 @@ def resolve_safe_data_path(user_input_path: str, data_dir: str) -> str:
     clean_name = os.path.basename(user_input_path.strip())
     ext = os.path.splitext(clean_name)[1].lower()
     if not clean_name or ext not in SUPPORTED_EXTENSIONS:
+        supported_list = ", ".join(sorted(SUPPORTED_EXTENSIONS))
         raise HTTPException(
             status_code=400,
-            detail="Invalid document path. Supported formats in data/: .pdf, .txt, .md, .csv, .tsv, .docx, .xlsx.",
+            detail=f"Invalid document path. Supported formats in data/: {supported_list}.",
         )
 
     if os.path.isdir(data_dir):

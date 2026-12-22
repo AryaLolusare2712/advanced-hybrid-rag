@@ -55,6 +55,8 @@ class Settings:
     LOG_FORMAT: str = "text"
     PREWARM_ON_STARTUP: bool = False
     CACHE_SEMANTIC_THRESHOLD: float = 0.90
+    VECTOR_BACKEND: str = "chroma"
+    RERANKER_BACKEND: str = "flashrank"
 
     def __post_init__(self) -> None:
         self.ENABLE_QUERY_CACHE = os.getenv("ENABLE_QUERY_CACHE", "true").lower() in ("true", "1", "yes")
@@ -73,6 +75,8 @@ class Settings:
         self.LOG_FORMAT = (os.getenv("LOG_FORMAT", self.LOG_FORMAT).strip().lower()) or "text"
         self.PREWARM_ON_STARTUP = os.getenv("PREWARM_ON_STARTUP", "false").lower() in ("true", "1", "yes")
         self.CACHE_SEMANTIC_THRESHOLD = float(os.getenv("CACHE_SEMANTIC_THRESHOLD", self.CACHE_SEMANTIC_THRESHOLD))
+        self.VECTOR_BACKEND = (os.getenv("VECTOR_BACKEND", self.VECTOR_BACKEND).strip().lower()) or "chroma"
+        self.RERANKER_BACKEND = (os.getenv("RERANKER_BACKEND", self.RERANKER_BACKEND).strip().lower()) or "flashrank"
         self.GROQ_API_KEY = os.getenv("GROQ_API_KEY", self.GROQ_API_KEY).strip()
         if not self.GROQ_API_KEY:
             try:

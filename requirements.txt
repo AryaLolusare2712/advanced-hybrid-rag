@@ -31,4 +31,5 @@ python-dotenv>=1.2.4
 
 # Testing & Client
 pytest>=9.2.0
+pytest-cov>=5.0.0
 httpx>=0.28.1

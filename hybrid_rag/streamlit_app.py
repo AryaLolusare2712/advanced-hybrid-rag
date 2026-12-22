@@ -42,7 +42,7 @@ import streamlit as st
 
 from hybrid_rag.ui_components import CUSTOM_CSS, render_chunk_cards, render_telemetry_chips
 from src.config import settings
-from src.ingest import compute_file_hash
+from src.ingest import compute_file_hash, render_pdf_page_png
 from src.pipeline import verify_answer_citations
 from src.security import (
     SUPPORTED_UPLOAD_EXTENSIONS,
@@ -99,6 +99,36 @@ def _render_telemetry_chips(telemetry: dict) -> None:
 
 def _render_chunk_cards(sources: list[dict], evidence_spans: list[dict] | None = None) -> None:
     render_chunk_cards(sources, evidence_spans=evidence_spans)
+
+
+def _render_pdf_page_preview(doc_paths: tuple[str, ...] | list[str], sources: list[dict], key_prefix: str) -> None:
+    pdf_by_name = {os.path.basename(p): p for p in doc_paths if str(p).lower().endswith(".pdf") and os.path.isfile(p)}
+    if not pdf_by_name or not sources:
+        return
+    options: list[tuple[str, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+    for src in sources:
+        fname = str(src.get("file", ""))
+        page = src.get("page")
+        if fname in pdf_by_name and isinstance(page, int) and page >= 1 and (fname, page) not in seen:
+            seen.add((fname, page))
+            options.append((fname, page, pdf_by_name[fname]))
+    if not options:
+        return
+    with st.expander(f"Visual PDF Page Grounding ({len(options)} cited page(s))"):
+        labels = [f"{fname} — Page {pg}" for fname, pg, _ in options]
+        chosen_idx = st.selectbox(
+            "Inspect rendered PDF page:",
+            range(len(options)),
+            format_func=lambda idx: labels[idx],
+            key=f"pdf_preview_{key_prefix}",
+        )
+        fname, pg, path = options[int(chosen_idx)]
+        try:
+            png_bytes = render_pdf_page_png(path, pg, dpi=140)
+            st.image(png_bytes, caption=f"{fname} — Page {pg}", use_container_width=True)
+        except Exception as exc:
+            st.caption(f"Page preview unavailable: {sanitize_error_message(exc)}")
 
 
 @st.cache_resource
@@ -466,11 +496,12 @@ def main() -> None:
         )
 
     with head_right:
+        supported_list = ", ".join(f"`{ext}`" for ext in sorted(SUPPORTED_UPLOAD_EXTENSIONS))
         with st.popover("About & Stack", use_container_width=True):
             st.markdown("**Architecture Pipeline**")
             st.markdown(
-                """
-                1. **Ingestion:** Extracts PDFs with layout tables plus `.txt`, `.md`, `.csv`, and `.tsv` using SHA-256 collection isolation.
+                f"""
+                1. **Ingestion:** Extracts PDFs with layout tables plus {supported_list} using SHA-256 collection isolation.
                 2. **Adaptive Retrieval:** Shifts BM25 vs. dense vector weights automatically based on numeric vs. conceptual query intent.
                 3. **Cross-Encoder Reranking:** Rescores candidates via FlashRank `ms-marco-TinyBERT-L-2-v2`.
                 4. **Security Guardrails:** Enforces injection filters, request cooldowns, session/daily quotas, and credential redaction.
@@ -570,6 +601,9 @@ def main() -> None:
                         st.caption(message["telemetry"])
                     if message.get("sources"):
                         _render_chunk_cards(message["sources"], evidence_spans=message.get("evidence_spans"))
+                        _render_pdf_page_preview(
+                            doc_paths, message["sources"], key_prefix=f"hist_{ws_key}_{id(message)}"
+                        )
 
             user_query = None
             if st.session_state.get("pending_query"):
@@ -804,6 +838,9 @@ def main() -> None:
                             }
                             _render_telemetry_chips(telemetry_data)
                             _render_chunk_cards(sources_info, evidence_spans=citation_check.get("evidence_spans"))
+                            _render_pdf_page_preview(
+                                doc_paths, sources_info, key_prefix=f"live_{ws_key}_{int(req_start * 1000)}"
+                            )
 
                             st.session_state.messages.append(
                                 {
@@ -828,7 +865,8 @@ def main() -> None:
     elif not provider_ready:
         pass
     else:
-        st.info("Please upload a supported document (.pdf, .txt, .md, .csv, .tsv) in the sidebar to begin.")
+        supported_list = ", ".join(sorted(SUPPORTED_UPLOAD_EXTENSIONS))
+        st.info(f"Please upload a supported document ({supported_list}) in the sidebar to begin.")
 
 
 if __name__ == "__main__":

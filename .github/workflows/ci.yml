@@ -11,6 +11,44 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        python-version: ['3.11', '3.12']
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache Python virtualenv
+        id: cache-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: ${{ runner.os }}-py${{ matrix.python-version }}-extras-${{ hashFiles('pyproject.toml') }}
+
+      - name: Install package with extras
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --no-cache-dir -e ".[dev]"
+
+      - name: Run tests with coverage
+        run: |
+          .venv/bin/python -m pytest -q --cov=src --cov=hybrid_rag --cov-report=term-missing --cov-report=xml --cov-fail-under=55
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            echo "### Python ${{ matrix.python-version }} Coverage Summary" >> "$GITHUB_STEP_SUMMARY"
+            .venv/bin/python -m coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY" || true
+          fi
+
+  test-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
         python-version: ['3.11']
 
     steps:
@@ -27,14 +65,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .venv
-          key: ${{ runner.os }}-py${{ matrix.python-version }}-venv-${{ hashFiles('requirements.txt') }}
+          key: ${{ runner.os }}-py${{ matrix.python-version }}-extras-${{ hashFiles('pyproject.toml') }}
 
-      - name: Install dependencies
+      - name: Install package with extras
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/pip install --no-cache-dir -r requirements.txt
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\pip.exe install --no-cache-dir -e ".[dev]"
 
       - name: Run tests
-        run: .venv/bin/python -m pytest -q
+        run: .\.venv\Scripts\python.exe -m pytest -q

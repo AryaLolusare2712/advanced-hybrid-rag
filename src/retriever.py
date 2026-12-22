@@ -8,9 +8,9 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 # Ensure modern SQLite3 on Linux / Streamlit Community Cloud for ChromaDB
 try:
@@ -322,13 +322,121 @@ class BM25RetrieverAdapter(BaseRetriever):
         return [self.documents[idx] for idx, _ in ranked_pairs]
 
 
+@runtime_checkable
+class VectorBackend(Protocol):
+    """Protocol for pluggable dense vector backends (e.g. Chroma, Qdrant, pgvector)."""
+
+    def as_retriever(
+        self,
+        documents: Sequence[Document],
+        collection_name: str,
+        embeddings: Any,
+        k: int,
+    ) -> Any: ...
+
+
+@runtime_checkable
+class RerankerBackend(Protocol):
+    """Protocol for pluggable cross-encoder or lightweight reranker backends."""
+
+    def build_compressor(self, model_name: str, top_n: int) -> Any: ...
+
+
+class ChromaVectorBackend:
+    """Default local persistent ChromaDB vector backend."""
+
+    def __init__(self, persist_directory: str | None = None):
+        self.persist_directory = persist_directory
+
+    def as_retriever(
+        self,
+        documents: Sequence[Document],
+        collection_name: str,
+        embeddings: Any,
+        k: int,
+    ) -> Any:
+        from langchain_chroma import Chroma
+
+        persist_dir = str(Path(self.persist_directory or settings.CHROMA_DB_DIR))
+        vectorstore = Chroma(
+            persist_directory=persist_dir,
+            embedding_function=embeddings,
+            collection_name=collection_name,
+        )
+        docs_list = list(documents)
+        if vectorstore._collection.count() == 0:
+            batch_size = 500
+            for start_idx in range(0, len(docs_list), batch_size):
+                vectorstore.add_documents(docs_list[start_idx : start_idx + batch_size])
+        return vectorstore.as_retriever(search_kwargs={"k": k})
+
+
+class FlashrankRerankerBackend:
+    """Default FlashRank cross-encoder reranker backend."""
+
+    def build_compressor(self, model_name: str, top_n: int) -> Any:
+        from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
+
+        try:
+            from flashrank import Ranker
+
+            FlashrankRerank.model_rebuild(_types_namespace={"Ranker": Ranker})
+        except Exception:
+            pass
+        return FlashrankRerank(model=model_name, top_n=top_n)
+
+
+class NoOpRerankerBackend:
+    """Pass-through reranker backend for latency-sensitive or offline deployments."""
+
+    class _PassThroughCompressor:
+        def __init__(self, top_n: int):
+            self.top_n = top_n
+
+        def compress_documents(self, documents: Sequence[Document], query: str) -> list[Document]:
+            return list(documents)[: self.top_n]
+
+    def build_compressor(self, model_name: str, top_n: int) -> Any:
+        return self._PassThroughCompressor(top_n=top_n)
+
+
+_VECTOR_BACKENDS: dict[str, Callable[[], VectorBackend]] = {"chroma": ChromaVectorBackend}
+_RERANKER_BACKENDS: dict[str, Callable[[], RerankerBackend]] = {
+    "flashrank": FlashrankRerankerBackend,
+    "none": NoOpRerankerBackend,
+    "noop": NoOpRerankerBackend,
+}
+
+
+def register_vector_backend(name: str, factory: Callable[[], VectorBackend]) -> None:
+    """Registers a custom VectorBackend factory by name."""
+    key = (name or "").strip().lower()
+    if not key:
+        raise ValueError("Vector backend name cannot be empty.")
+    _VECTOR_BACKENDS[key] = factory
+
+
+def register_reranker_backend(name: str, factory: Callable[[], RerankerBackend]) -> None:
+    """Registers a custom RerankerBackend factory by name."""
+    key = (name or "").strip().lower()
+    if not key:
+        raise ValueError("Reranker backend name cannot be empty.")
+    _RERANKER_BACKENDS[key] = factory
+
+
 class HybridRetrieverBuilder:
-    """Builds a hybrid retriever with FlashRank reranking and isolated collections."""
+    """Builds a hybrid retriever with pluggable vector/reranker backends and isolated collections."""
 
     _embeddings_cache: HuggingFaceEmbeddings | None = None
     _embeddings_lock = threading.Lock()
 
-    def __init__(self, documents: list[Document], collection_name: str | None = None):
+    def __init__(
+        self,
+        documents: list[Document],
+        collection_name: str | None = None,
+        vector_backend: VectorBackend | None = None,
+        reranker_backend: RerankerBackend | None = None,
+    ):
         if not documents:
             raise ValueError("At least one document is required to build the retriever.")
         self.documents = documents
@@ -345,6 +453,24 @@ class HybridRetrieverBuilder:
             self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_ws_{combined_hash}_{embed_tag}"
         else:
             self.collection_name = f"{settings.CHROMA_COLLECTION_NAME}_{embed_tag}"
+
+        if vector_backend is not None:
+            self.vector_backend = vector_backend
+        else:
+            vb_name = (getattr(settings, "VECTOR_BACKEND", "chroma") or "chroma").strip().lower()
+            vb_factory = _VECTOR_BACKENDS.get(vb_name)
+            if vb_factory is None:
+                raise ValueError(f"Unsupported VECTOR_BACKEND: '{vb_name}'. Available: {sorted(_VECTOR_BACKENDS)}")
+            self.vector_backend = vb_factory()
+
+        if reranker_backend is not None:
+            self.reranker_backend = reranker_backend
+        else:
+            rb_name = (getattr(settings, "RERANKER_BACKEND", "flashrank") or "flashrank").strip().lower()
+            rb_factory = _RERANKER_BACKENDS.get(rb_name)
+            if rb_factory is None:
+                raise ValueError(f"Unsupported RERANKER_BACKEND: '{rb_name}'. Available: {sorted(_RERANKER_BACKENDS)}")
+            self.reranker_backend = rb_factory()
 
         self.embeddings = self._get_or_create_embeddings()
 
@@ -363,20 +489,13 @@ class HybridRetrieverBuilder:
         return cls._embeddings_cache
 
     def _build_dense_retriever(self):
-        """Initializes Chroma Vector Store for semantic search without duplicating existing chunks."""
-        from langchain_chroma import Chroma
-
-        persist_dir = str(Path(settings.CHROMA_DB_DIR))
-        vectorstore = Chroma(
-            persist_directory=persist_dir,
-            embedding_function=self.embeddings,
-            collection_name=self.collection_name,
+        """Initializes dense vector search via the configured VectorBackend."""
+        return self.vector_backend.as_retriever(
+            self.documents,
+            self.collection_name,
+            self.embeddings,
+            settings.DENSE_K,
         )
-        if vectorstore._collection.count() == 0:
-            batch_size = 500
-            for start_idx in range(0, len(self.documents), batch_size):
-                vectorstore.add_documents(self.documents[start_idx : start_idx + batch_size])
-        return vectorstore.as_retriever(search_kwargs={"k": settings.DENSE_K})
 
     @staticmethod
     def _compute_chunks_fingerprint(documents: Sequence[Document]) -> str:
@@ -422,29 +541,25 @@ class HybridRetrieverBuilder:
         return self._build_fallback_retriever(query)
 
     def get_hybrid_reranked_retriever(self) -> Any:
-        """Combines dense + sparse retrievers and reranks top candidates with FlashRank."""
+        """Combines dense + sparse retrievers and reranks top candidates with the configured RerankerBackend."""
         ensemble = self._build_fallback_retriever()
 
-        try:
-            from langchain_community.document_compressors.flashrank_rerank import (
-                FlashrankRerank,
-            )
-        except ImportError:
-            logger.warning("FlashRank reranker is unavailable; using hybrid fallback retriever.")
-            return ensemble
-
-        try:
-            from flashrank import Ranker
-
-            FlashrankRerank.model_rebuild(_types_namespace={"Ranker": Ranker})
-        except Exception:
-            pass
-
-        try:
-            compressor = FlashrankRerank(
-                model=settings.RERANK_MODEL,
+        if isinstance(self.reranker_backend, FlashrankRerankerBackend):
+            try:
+                compressor = self.reranker_backend.build_compressor(
+                    model_name=settings.RERANK_MODEL,
+                    top_n=min(max(12, settings.RERANK_TOP_N * 3), len(self.documents)),
+                )
+            except ImportError:
+                logger.warning("FlashRank reranker is unavailable; using hybrid fallback retriever.")
+                return ensemble
+        else:
+            compressor = self.reranker_backend.build_compressor(
+                model_name=settings.RERANK_MODEL,
                 top_n=min(max(12, settings.RERANK_TOP_N * 3), len(self.documents)),
             )
+
+        try:
             hybrid_retriever = HybridFlashrankRetriever(
                 base_retriever=ensemble,
                 base_compressor=compressor,
@@ -452,11 +567,13 @@ class HybridRetrieverBuilder:
                 similarity_threshold=float(getattr(settings, "SCORE_THRESHOLD", 0.0) or 0.0),
             )
             logger.info(
-                "Hybrid + FlashRank retriever initialized successfully for collection: %s", self.collection_name
+                "Hybrid + %s retriever initialized successfully for collection: %s",
+                type(self.reranker_backend).__name__,
+                self.collection_name,
             )
             return hybrid_retriever
         except Exception as exc:  # pragma: no cover - exercised in runtime integration
-            logger.warning("FlashRank reranking failed, using hybrid fallback retriever. Error: %s", exc)
+            logger.warning("Reranking initialization failed, using hybrid fallback retriever. Error: %s", exc)
             return ensemble
 
 

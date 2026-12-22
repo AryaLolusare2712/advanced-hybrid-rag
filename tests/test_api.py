@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
@@ -692,3 +693,34 @@ def test_openapi_metadata_json_logging_and_disk_purge(tmp_path, monkeypatch):
     assert purged["chunk_files_deleted"] == 1
     assert not bm25_file.exists()
     assert not chunk_file.exists()
+
+
+def test_pdf_page_preview_endpoint_and_dynamic_supported_formats_detail():
+    from fastapi import HTTPException
+
+    from src.api_security import resolve_safe_data_path
+
+    # 1. Dynamic format list includes .html and .json
+    with pytest.raises(HTTPException) as exc_info:
+        resolve_safe_data_path("malware.exe", "data")
+    assert ".html" in exc_info.value.detail
+    assert ".json" in exc_info.value.detail
+
+    # 2. PDF page preview PNG endpoint returns real PNG bytes & validates bounds
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "pdf_preview_1"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.document_paths = ["data/financial_report.pdf"]
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    _PIPELINE_REGISTRY["pdf_preview_1"] = mock_pipe
+
+    resp = client.get("/documents/pdf_preview_1/pages/1.png?dpi=100")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.content.startswith(b"\x89PNG")
+
+    oob = client.get("/documents/pdf_preview_1/pages/99.png")
+    assert oob.status_code == 400
+
+    missing = client.get("/documents/no_such_doc/pages/1.png")
+    assert missing.status_code == 404

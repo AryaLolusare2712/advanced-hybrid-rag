@@ -153,8 +153,21 @@ hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?" --json
 ```bash
 hybrid-rag health --json       # Verify storage permissions & LLM provider readiness
 hybrid-rag ingest data/financial_report.pdf   # Pre-warm vector, BM25 & chunk caches
+hybrid-rag mcp data/financial_report.pdf      # Start stdio MCP server for IDE / agent tools
 hybrid-rag ui                  # Launch Streamlit UI (:8501)
 hybrid-rag serve               # Launch FastAPI server (:8000)
+```
+
+Connect Claude Desktop, Cursor, or Antigravity via stdio MCP:
+```json
+{
+  "mcpServers": {
+    "hybrid-rag": {
+      "command": "hybrid-rag",
+      "args": ["mcp", "data/financial_report.pdf"]
+    }
+  }
+}
 ```
 
 **2. Streamlit Web UI**
