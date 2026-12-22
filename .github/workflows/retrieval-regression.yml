@@ -66,14 +66,14 @@ jobs:
           lines = [
               "### Retrieval Comparison (`data/financial_report.pdf`, top_k=4)",
               "",
-              "| Strategy | Evidence Recall@4 | Page Hit@4 | MRR@4 | Missed | Avg Latency |",
-              "| --- | ---: | ---: | ---: | ---: | ---: |",
+              "| Strategy | Evidence Recall@4 | Page Hit@4 | MRR@4 | Avg Latency |",
+              "| --- | ---: | ---: | ---: | ---: |",
           ]
           for row in report.get("results", []):
               lines.append(
                   f"| {row['strategy']} | {row['evidence_recall']*100:.2f}% | "
                   f"{row['page_hit_rate']*100:.2f}% | {row['mrr']:.4f} | "
-                  f"{row['missed_count']}/{row['num_queries']} | {row['avg_latency_ms']:.2f} ms |"
+                  f"{row['avg_latency_ms']:.2f} ms |"
               )
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")

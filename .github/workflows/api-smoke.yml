@@ -93,12 +93,14 @@ jobs:
               with urllib.request.urlopen("http://127.0.0.1:8000/metrics", timeout=5) as resp:
                   assert resp.status == 200
                   metrics = json.loads(resp.read().decode("utf-8"))
-                  assert "uptime_seconds" in metrics
+                  assert "total_requests" in metrics
+                  assert "loaded_documents" in metrics
 
               with urllib.request.urlopen("http://127.0.0.1:8000/metrics?format=prometheus", timeout=5) as resp:
                   assert resp.status == 200
                   prom = resp.read().decode("utf-8")
-                  assert "# TYPE rag_queries_total counter" in prom
+                  assert "# TYPE rag_api_queries_total counter" in prom
+                  assert "# TYPE rag_api_query_duration_ms histogram" in prom
 
               print("All FastAPI live smoke checks passed.")
           finally:
