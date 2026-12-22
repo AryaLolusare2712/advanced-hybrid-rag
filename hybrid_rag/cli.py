@@ -28,7 +28,14 @@ def _resolve_streamlit_app(explicit_path: str | None = None) -> Path | None:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    import uvicorn
+    try:
+        import uvicorn
+    except ImportError:
+        print(
+            'API dependencies are not installed. Run: pip install "advanced-hybrid-rag[api]"',
+            file=sys.stderr,
+        )
+        return 1
 
     uvicorn.run(
         "src.api:app",
@@ -40,6 +47,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
+    try:
+        import streamlit  # noqa: F401
+    except ImportError:
+        print(
+            'UI dependencies are not installed. Run: pip install "advanced-hybrid-rag[ui]"',
+            file=sys.stderr,
+        )
+        return 1
+
     app_path = _resolve_streamlit_app(args.app)
     if app_path is None:
         print(

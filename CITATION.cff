@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use Advanced Production Hybrid RAG Engine in your research or engineering benchmarks, please cite it using this metadata."
+title: "Advanced Production Hybrid RAG Engine"
+type: software
+version: "1.4.2"
+license: MIT
+repository-code: "https://github.com/ShashankS1011/advanced-hybrid-rag"
+url: "https://shashanks1011.github.io/advanced-hybrid-rag/"
+authors:
+  - name: "Shashank Singh"
+    alias: "ShashankS1011"
+abstract: >-
+  Open-source production Hybrid RAG engine combining table-aware PyMuPDF, OOXML, CSV/JSON, and stdlib HTML ingestion
+  with compound-token BM25, SHA-256 isolated ChromaDB embeddings, query-adaptive ensemble weighting,
+  FlashRank cross-encoder reranking, citation precision verification, and FastAPI/Streamlit serving.
+keywords:
+  - rag
+  - hybrid-search
+  - bm25
+  - chromadb
+  - flashrank
+  - reranking
+  - citation-verification
+  - fastapi
+  - streamlit

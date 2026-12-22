@@ -51,6 +51,7 @@ class Settings:
     API_AUTH_TOKEN: str = ""
     CORS_ALLOW_ORIGINS: str = "*"
     API_RATE_LIMIT_RPM: int = 60
+    MAX_JOB_AGE_SECONDS: float = 3600.0
 
     def __post_init__(self) -> None:
         self.ENABLE_QUERY_CACHE = os.getenv("ENABLE_QUERY_CACHE", "true").lower() in ("true", "1", "yes")
@@ -65,6 +66,7 @@ class Settings:
         self.API_AUTH_TOKEN = os.getenv("API_AUTH_TOKEN", self.API_AUTH_TOKEN).strip()
         self.CORS_ALLOW_ORIGINS = os.getenv("CORS_ALLOW_ORIGINS", self.CORS_ALLOW_ORIGINS).strip() or "*"
         self.API_RATE_LIMIT_RPM = int(os.getenv("API_RATE_LIMIT_RPM", self.API_RATE_LIMIT_RPM))
+        self.MAX_JOB_AGE_SECONDS = float(os.getenv("MAX_JOB_AGE_SECONDS", self.MAX_JOB_AGE_SECONDS))
         self.GROQ_API_KEY = os.getenv("GROQ_API_KEY", self.GROQ_API_KEY).strip()
         if not self.GROQ_API_KEY:
             try:
@@ -148,6 +150,8 @@ class Settings:
             raise ValueError("CACHE_TTL_SECONDS cannot be negative.")
         if self.API_RATE_LIMIT_RPM < 0:
             raise ValueError("API_RATE_LIMIT_RPM cannot be negative.")
+        if self.MAX_JOB_AGE_SECONDS < 0:
+            raise ValueError("MAX_JOB_AGE_SECONDS cannot be negative.")
 
     @property
     def active_model_name(self) -> str:

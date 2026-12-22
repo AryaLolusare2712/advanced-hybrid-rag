@@ -3,11 +3,17 @@ import json
 import logging
 import math
 import re
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+
+from src.eval_suites import (
+    PUBLIC_BENCHMARK_CORPORA,
+    RESEARCH_PAPER_BENCHMARK,
+    SAMPLE_BENCHMARK,
+    ensure_public_corpus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,8 +210,99 @@ def compute_faithfulness_score(answer: str, retrieved_contexts: list[str]) -> di
     }
 
 
-def compute_citation_score(predicted_answer: str, retrieved_contexts: list[str]) -> float:
+_PAGE_BLOCK_RE = re.compile(r"\[Page\s+(\d+)(?:\s*-\s*[^\]]+)?\]", re.IGNORECASE)
+
+
+def _extract_page_blocks(retrieved_contexts: list[str]) -> dict[int, str]:
+    """Maps 1-based page numbers to their concatenated retrieved context text blocks."""
+    page_texts: dict[int, list[str]] = {}
+    for raw_ctx in retrieved_contexts or []:
+        text = str(raw_ctx or "")
+        matches = list(_PAGE_BLOCK_RE.finditer(text))
+        if not matches:
+            continue
+        for idx, match in enumerate(matches):
+            page_num = int(match.group(1))
+            start = match.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            segment = text[start:end].strip()
+            page_texts.setdefault(page_num, []).append(segment)
+    return {pg: "\n".join(parts) for pg, parts in page_texts.items()}
+
+
+def compute_citation_precision(predicted_answer: str, retrieved_contexts: list[str]) -> dict[str, Any]:
+    """Verifies both [Page X] presence and per-page lexical/numeric alignment for each cited claim."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", predicted_answer or "") if s.strip()]
+    if not sentences:
+        sentences = [predicted_answer] if (predicted_answer or "").strip() else []
+
+    page_blocks = _extract_page_blocks(retrieved_contexts)
+    context_blob = " ".join(retrieved_contexts or [])
+
+    total = 0
+    aligned = 0
+    mismatched: list[dict[str, Any]] = []
+
+    for sent in sentences:
+        cited = [int(p) for p in re.findall(r"\[Page\s+(\d+)\]", sent, re.IGNORECASE)]
+        if not cited:
+            continue
+        clean_sent = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", sent, flags=re.IGNORECASE).strip()
+        sent_numbers = set(re.findall(r"\d+(?:\.\d+)?", clean_sent))
+        sent_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", clean_sent.lower())
+            if len(tok) >= 3 and tok not in _FAITHFULNESS_STOPWORDS
+        ]
+
+        for page_num in cited:
+            total += 1
+            if f"[Page {page_num}" not in context_blob:
+                mismatched.append({"page": page_num, "reason": "page_not_in_context", "sentence": clean_sent})
+                continue
+
+            block = page_blocks.get(page_num, "")
+            if not block:
+                aligned += 1
+                continue
+
+            block_lower = block.lower()
+            block_tokens = set(re.findall(r"[a-z0-9]+", block_lower))
+            block_numbers = set(re.findall(r"\d+(?:\.\d+)?", block_lower))
+
+            if sent_numbers and not sent_numbers.issubset(block_numbers):
+                mismatched.append({"page": page_num, "reason": "number_mismatch_on_page", "sentence": clean_sent})
+                continue
+
+            if not sent_tokens:
+                aligned += 1
+                continue
+
+            matched_tokens = sum(1 for tok in sent_tokens if tok in block_tokens)
+            if matched_tokens >= 1 and (matched_tokens / len(sent_tokens)) >= 0.25:
+                aligned += 1
+            else:
+                mismatched.append({"page": page_num, "reason": "lexical_mismatch_on_page", "sentence": clean_sent})
+
+    precision = round(aligned / total, 4) if total else 0.0
+    return {
+        "citation_precision": precision,
+        "total_citations": total,
+        "aligned_citations": aligned,
+        "mismatched_citations": mismatched,
+    }
+
+
+def compute_citation_score(
+    predicted_answer: str,
+    retrieved_contexts: list[str],
+    per_page_check: bool = False,
+) -> float:
     """Verifies that [Page X] citations in the answer correspond to extracted context pages."""
+    if per_page_check:
+        res = compute_citation_precision(predicted_answer, retrieved_contexts)
+        return float(res["citation_precision"]) if res["total_citations"] else 0.0
+
     cited_pages = [int(p) for p in re.findall(r"\[Page\s+(\d+)\]", predicted_answer, re.IGNORECASE)]
     if not cited_pages:
         return 0.0
@@ -339,173 +436,7 @@ def evaluate_rag_pipeline(
     return report
 
 
-SAMPLE_BENCHMARK = [
-    {
-        "question": "What was the total revenue recorded by Acme Corporation in Q4 2025?",
-        "ground_truth": "Acme Corporation recorded a total net revenue of $12.5 Million in Q4 2025.",
-        "expected_terms": ["$12.5"],
-        "expected_page": 1,
-    },
-    {
-        "question": "What was the operating expense and EBITDA margin?",
-        "ground_truth": "Operating expenses were $7.2 Million yielding an EBITDA margin of 28.5%.",
-        "expected_terms": ["$7.2", "28.5%"],
-        "expected_page": 1,
-    },
-    {
-        "question": "What are the primary operational risks identified for FY2026?",
-        "ground_truth": "Key risks include cloud vendor supply chain constraints and increased electricity costs.",
-        "expected_terms": ["supply chain", "electricity"],
-        "expected_page": 1,
-    },
-]
-
-RESEARCH_PAPER_BENCHMARK = [
-    {
-        "question": "What are the simulated carbon emissions in kg CO2 for Round Robin, Perf-Greedy, and Proposed Model in the 10,000-task simulation?",
-        "expected_terms": ["610.5", "420"],
-        "expected_page": 5,
-    },
-    {
-        "question": "What percentage average latency increase is projected when buffering delay-tolerant tasks during carbon peaks?",
-        "expected_terms": ["14%"],
-        "expected_page": 5,
-    },
-    {
-        "question": "How does the paper distinguish Red AI from Green AI?",
-        "expected_terms": ["Red AI", "Green AI"],
-        "expected_page": 2,
-    },
-    {
-        "question": "What persistent flaw is identified in spatial shifting regarding the Cost of Migration?",
-        "expected_terms": ["Cost of Migration"],
-        "expected_page": 3,
-    },
-    {
-        "question": "What core limitation makes temporal shifting vulnerable to sudden cloud cover over solar farms?",
-        "expected_terms": ["forecasting inaccuracies", "solar farms"],
-        "expected_page": 6,
-    },
-    {
-        "question": "What DOI belongs to reference [17] EASE: Energy-Aware Job Scheduling for Vehicular Edge Networks?",
-        "expected_terms": ["10.1109/TGCN.2022.3199171"],
-        "expected_page": 7,
-    },
-]
-
-
-PUBLIC_BENCHMARK_CORPORA = {
-    "arxiv_2005_11401": {
-        "title": "Lewis et al. (2020) - Retrieval-Augmented Generation (arXiv:2005.11401)",
-        "url": "https://arxiv.org/pdf/2005.11401",
-        "filename": "arxiv_2005_11401.pdf",
-        "queries": [
-            {
-                "question": "How is the Wikipedia knowledge source split and indexed in FAISS for non-parametric memory?",
-                "expected_terms": ["100-word", "21M", "FAISS"],
-            },
-            {
-                "question": "Which pre-trained seq2seq generator and parameter count does RAG use?",
-                "expected_terms": ["BART-large", "400M"],
-            },
-            {
-                "question": "How does DPR compute document retrieval probabilities using BERT encoders?",
-                "expected_terms": ["bi-encoder", "BERT"],
-            },
-            {
-                "question": "Why can't RAG-Sequence decoding be solved by a single conventional beam search?",
-                "expected_terms": ["beam search", "Thorough Decoding"],
-            },
-            {
-                "question": "What exact match test scores did RAG-Sequence achieve on Natural Questions and TriviaQA in Table 1?",
-                "expected_terms": ["RAG-Seq", "44.5", "56.8"],
-            },
-            {
-                "question": "In Table 4 human assessments for Jeopardy question generation, what percentage preferred RAG vs BART for factuality?",
-                "expected_terms": ["42.7%", "7.1%"],
-            },
-            {
-                "question": "How close were RAG results on FEVER fact verification compared to state-of-the-art supervised pipelines?",
-                "expected_terms": ["FEVER", "4.3%"],
-            },
-            {
-                "question": "What does index hot-swapping demonstrate when updating Wikipedia from 2016 to 2018?",
-                "expected_terms": ["hot-swap", "non-parametric"],
-            },
-            {
-                "question": "What decoding approximation avoids evaluating hypotheses across every retrieved document in RAG-Sequence?",
-                "expected_terms": ["Fast Decoding"],
-            },
-            {
-                "question": "How does Table 2 compare RAG-Token and RAG-Sequence on Jeopardy or MS-MARCO?",
-                "expected_terms": ["Table 2", "RAG-Token", "RAG-Seq."],
-            },
-        ],
-    },
-    "rfc9110": {
-        "title": "IETF RFC 9110 - HTTP Semantics",
-        "url": "https://www.rfc-editor.org/rfc/rfc9110.txt",
-        "filename": "rfc9110.txt",
-        "queries": [
-            {
-                "question": "What does HTTP status code 422 Unprocessable Content indicate compared to 415 Unsupported Media Type?",
-                "expected_terms": ["422", "415", "syntax of the request content is correct"],
-            },
-            {
-                "question": "Which header MUST a server include when returning a 426 Upgrade Required status code?",
-                "expected_terms": ["426", "Upgrade header field"],
-            },
-            {
-                "question": "What is the purpose of the 308 Permanent Redirect status code in Section 15.4.9?",
-                "expected_terms": ["308", "new permanent URI", "15.4.9"],
-            },
-            {
-                "question": "How are conditional request header fields prioritized in Section 13.2.2 Precedence of Preconditions?",
-                "expected_terms": ["13.2.2", "Precedence of Preconditions", "lost update"],
-            },
-            {
-                "question": "When servers return 503 Service Unavailable or 3xx redirects, what does the Retry-After header convey?",
-                "expected_terms": ["Retry-After", "503"],
-            },
-            {
-                "question": "What defines Safe Methods in Section 9.2.1 regarding origin server state changes?",
-                "expected_terms": ["Safe Methods", "read-only", "9.2.1"],
-            },
-            {
-                "question": "What parts of a request message does the Vary response header describe?",
-                "expected_terms": ["Vary", "wildcard member", "origin server"],
-            },
-            {
-                "question": "When should a server return status code 413 Content Too Large and MAY it close the connection?",
-                "expected_terms": ["413", "Content Too Large", "willing or able"],
-            },
-            {
-                "question": "Why are HTTP responses to the HEAD method prohibited from including content?",
-                "expected_terms": ["HEAD", "never include", "9.3.2"],
-            },
-            {
-                "question": "How does HTTP represent protocol version numbers using major and minor digits?",
-                "expected_terms": ["major version", "minor version"],
-            },
-        ],
-    },
-}
-
-
-def ensure_public_corpus(cache_dir: str | Path = ".cache/benchmarks") -> dict[str, Path]:
-    """Downloads public evaluation documents into a local cache directory if not already present."""
-    root = Path(cache_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    resolved: dict[str, Path] = {}
-    for key, spec in PUBLIC_BENCHMARK_CORPORA.items():
-        dst = root / spec["filename"]
-        if not dst.exists() or dst.stat().st_size == 0:
-            logger.info("Downloading public benchmark document: %s", spec["url"])
-            req = urllib.request.Request(spec["url"], headers={"User-Agent": "advanced-hybrid-rag-benchmark/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                dst.write_bytes(resp.read())
-        resolved[key] = dst
-    return resolved
+# Benchmark suites live in src/eval_suites.py and are re-exported above.
 
 
 def _score_retrieved_docs(
@@ -733,6 +664,33 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def load_custom_questions(path: str | Path) -> list[dict[str, str]]:
+    """Loads and validates a JSON list of {"question": ..., "ground_truth": ...} benchmark items."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Questions file not found: {target}")
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in questions file '{target}': {exc}") from exc
+
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Questions file must contain a non-empty JSON array of Q&A objects.")
+
+    validated: list[dict[str, str]] = []
+    for idx, item in enumerate(payload):
+        if not isinstance(item, dict):
+            raise ValueError(f"Question entry at index {idx} must be a JSON object.")
+        question = item.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError(f"Question entry at index {idx} must have a non-empty 'question' string.")
+        ground_truth = item.get("ground_truth", "")
+        if not isinstance(ground_truth, str):
+            raise ValueError(f"Question entry at index {idx} has non-string 'ground_truth'.")
+        validated.append({"question": question.strip(), "ground_truth": ground_truth.strip()})
+    return validated
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate RAG Pipeline on sample benchmarks")
     parser.add_argument("--pdf", default="data/financial_report.pdf", help="Path to evaluation PDF")
@@ -751,6 +709,11 @@ def main():
     )
     parser.add_argument("--top-k", type=int, default=4, help="Top-K chunks for retrieval comparison")
     parser.add_argument("--output", default="evaluation_report.json", help="Path to save evaluation report")
+    parser.add_argument(
+        "--questions",
+        default=None,
+        help='Path to a custom JSON array of {"question": ..., "ground_truth": ...} evaluation items',
+    )
     parser.add_argument(
         "--markdown",
         default=None,
@@ -799,6 +762,8 @@ def main():
         maybe_write_markdown(comp)
         return
 
+    custom_questions = load_custom_questions(args.questions) if args.questions else SAMPLE_BENCHMARK
+
     from src.pipeline import RAGPipeline
 
     print(f"Initializing RAG Pipeline for: {args.pdf}")
@@ -807,7 +772,7 @@ def main():
     print("Running evaluation on benchmark questions...")
     report = evaluate_rag_pipeline(
         pipeline,
-        SAMPLE_BENCHMARK,
+        custom_questions,
         use_ragas=args.ragas,
         check_faithfulness=not args.no_faithfulness,
     )

@@ -1,4 +1,5 @@
 import hashlib
+import html as html_lib
 import io
 import json
 import logging
@@ -6,6 +7,7 @@ import os
 import re
 import zipfile
 from collections.abc import Iterable, Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,118 @@ from src.utils import time_execution
 logger = logging.getLogger(__name__)
 
 MAX_XML_ENTRY_BYTES = 20 * 1024 * 1024  # 20 MB guard against compressed XML bombs
+MAX_HTML_INPUT_BYTES = 20 * 1024 * 1024  # 20 MB guard for HTML ingestion
+MAX_HTML_NESTING_DEPTH = 256
 # Cap on records per JSON document group, so one large array does not become a single Document.
 MAX_JSON_RECORDS_PER_DOCUMENT = 200
+
+_HTML_SKIP_TAGS = frozenset({"script", "style", "noscript"})
+_HTML_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "td",
+        "th",
+        "tr",
+        "ul",
+    }
+)
+
+
+class _SafeHTMLTextExtractor(HTMLParser):
+    """Stdlib HTMLParser extracting visible text while stripping script/style/noscript tags safely."""
+
+    def __init__(self, max_depth: int = MAX_HTML_NESTING_DEPTH):
+        super().__init__(convert_charrefs=True)
+        self.max_depth = int(max_depth)
+        self._depth = 0
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_low = tag.lower()
+        if tag_low not in _HTML_VOID_TAGS:
+            self._depth += 1
+            if self._depth > self.max_depth:
+                raise ValueError(f"HTML nesting depth exceeds safe limit ({self.max_depth}).")
+        if tag_low in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth == 0:
+            if tag_low == "title":
+                self._in_title = True
+            elif tag_low in _HTML_BLOCK_TAGS:
+                self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_low = tag.lower()
+        if tag_low not in _HTML_VOID_TAGS and self._depth > 0:
+            self._depth -= 1
+        if tag_low in _HTML_SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth == 0:
+            if tag_low == "title":
+                self._in_title = False
+                self._parts.append("\n")
+            elif tag_low in _HTML_BLOCK_TAGS:
+                self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        self._parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:  # pragma: no cover - convert_charrefs handles entities
+        if self._skip_depth == 0:
+            self._parts.append(html_lib.unescape(f"&{name};"))
+
+    def handle_charref(self, name: str) -> None:  # pragma: no cover - convert_charrefs handles charrefs
+        if self._skip_depth == 0:
+            self._parts.append(html_lib.unescape(f"&#{name};"))
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+        cleaned = "\n".join(ln for ln in lines if ln)
+        return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+    def get_title(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self.title_parts)).strip()
 
 
 def _format_table_as_markdown(table_data: list[list[str | None]]) -> str:
@@ -520,14 +632,54 @@ class DocumentIngestor:
 
         return documents
 
+    def load_html(self, file_path: str | os.PathLike[str]) -> list[Document]:
+        """Loads an HTML (.html/.htm) document using stdlib html.parser while stripping script/style tags safely."""
+        resolved_path = os.path.normpath(str(file_path))
+        path = Path(resolved_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"File not found: {path}")
+        if path.stat().st_size > MAX_HTML_INPUT_BYTES:
+            raise ValueError(f"HTML file '{path.name}' exceeds safe size limit ({MAX_HTML_INPUT_BYTES} bytes).")
+
+        doc_hash = compute_file_hash(resolved_path)
+        try:
+            raw_html = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raw_html = path.read_text(encoding="latin-1")
+
+        if not raw_html.strip():
+            return []
+
+        extractor = _SafeHTMLTextExtractor()
+        extractor.feed(raw_html)
+        extractor.close()
+        text = extractor.get_text()
+        if not text:
+            return []
+
+        metadata: dict[str, Any] = {
+            "source": str(path),
+            "source_file": path.name,
+            "doc_id": doc_hash,
+            "page": 0,
+            "total_pages": 1,
+            "format": "html",
+        }
+        title = extractor.get_title()
+        if title:
+            metadata["title"] = title
+        return [Document(page_content=text, metadata=metadata)]
+
     def load_document(self, file_path: str | os.PathLike[str]) -> list[Document]:
-        """Loads a document of any supported format (.pdf, .txt, .md, .json, .jsonl, .csv, .tsv, .docx, .xlsx)."""
+        """Loads a document of any supported format (.pdf, .txt, .md, .html, .htm, .json, .jsonl, .csv, .tsv, .docx, .xlsx)."""
         path = Path(file_path)
         ext = path.suffix.lower()
         if ext == ".pdf":
             return self.load_pdf(file_path)
         elif ext in (".txt", ".md"):
             return self.load_text(file_path)
+        elif ext in (".html", ".htm"):
+            return self.load_html(file_path)
         elif ext == ".json":
             return self.load_json(file_path)
         elif ext == ".jsonl":
@@ -541,7 +693,7 @@ class DocumentIngestor:
         else:
             raise ValueError(
                 f"Unsupported file format: {ext}. "
-                "Supported formats: .pdf, .txt, .md, .json, .jsonl, .csv, .tsv, .docx, .xlsx"
+                "Supported formats: .pdf, .txt, .md, .html, .htm, .json, .jsonl, .csv, .tsv, .docx, .xlsx"
             )
 
     def load_documents(self, file_paths: list[str | os.PathLike[str]]) -> list[Document]:

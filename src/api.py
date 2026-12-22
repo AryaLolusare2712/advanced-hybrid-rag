@@ -21,6 +21,7 @@ from src.api_jobs import (
     _INGEST_JOBS,
     build_document_info,
     create_queued_job,
+    delete_job,
     execute_ingestion_job,
     get_job_snapshot,
     list_jobs_snapshot,
@@ -44,6 +45,7 @@ from src.api_schemas import (
     DocumentEvictionResponse,
     DocumentInfo,
     IngestionJobInfo,
+    JobDeletionResponse,
     ModelComparisonItem,
     QueryRequest,
     QueryResponse,
@@ -437,6 +439,23 @@ def get_ingestion_job(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
     return job
+
+
+@app.delete("/jobs/{job_id}", response_model=JobDeletionResponse, dependencies=[Depends(verify_api_auth)])
+def delete_ingestion_job(job_id: str):
+    deleted, status = delete_job(job_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    if not deleted:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job '{job_id}' is currently '{status}' and cannot be deleted until finished.",
+        )
+    return JobDeletionResponse(
+        job_id=job_id,
+        deleted=True,
+        detail=f"Job '{job_id}' deleted from tracking history.",
+    )
 
 
 def _run_scoped_query_sync(

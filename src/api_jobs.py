@@ -17,6 +17,7 @@ from fastapi.concurrency import run_in_threadpool
 from src.api_metrics import _API_METRICS, _METRICS_LOCK
 from src.api_schemas import DocumentInfo, IngestionJobInfo
 from src.api_security import public_api_error_message
+from src.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,7 @@ _INGEST_JOBS: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _INGEST_JOBS_LOCK = threading.RLock()
 _MAX_TRACKED_JOBS = 200
 _REGISTRY_LOCK = threading.Lock()
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed"})
 
 
 def read_registry_unlocked(registry_file: str) -> dict[str, list[str]]:
@@ -86,7 +88,26 @@ def build_document_info(doc_id: str, pipe: Any) -> DocumentInfo:
     )
 
 
+def prune_expired_jobs(max_age_seconds: float | None = None, now: float | None = None) -> int:
+    """Removes finished ingestion jobs older than MAX_JOB_AGE_SECONDS and returns the pruned count."""
+    ttl = float(settings.MAX_JOB_AGE_SECONDS if max_age_seconds is None else max_age_seconds)
+    if ttl <= 0.0:
+        return 0
+    current = time.time() if now is None else float(now)
+    with _INGEST_JOBS_LOCK:
+        stale_ids = [
+            jid
+            for jid, job in _INGEST_JOBS.items()
+            if job.get("status") in _TERMINAL_JOB_STATUSES
+            and (current - float(job.get("updated_at") or job.get("created_at") or current)) > ttl
+        ]
+        for jid in stale_ids:
+            _INGEST_JOBS.pop(jid, None)
+        return len(stale_ids)
+
+
 def create_queued_job(target_paths: list[str]) -> dict[str, Any]:
+    prune_expired_jobs()
     now = time.time()
     job_id = f"job_{uuid.uuid4().hex[:12]}"
     filenames = [os.path.basename(p) for p in target_paths]
@@ -111,15 +132,30 @@ def create_queued_job(target_paths: list[str]) -> dict[str, Any]:
 
 
 def list_jobs_snapshot() -> list[IngestionJobInfo]:
+    prune_expired_jobs()
     with _INGEST_JOBS_LOCK:
         items = list(_INGEST_JOBS.values())
     return [IngestionJobInfo(**item) for item in reversed(items)]
 
 
 def get_job_snapshot(job_id: str) -> IngestionJobInfo | None:
+    prune_expired_jobs()
     with _INGEST_JOBS_LOCK:
         item = _INGEST_JOBS.get(job_id)
     return IngestionJobInfo(**item) if item is not None else None
+
+
+def delete_job(job_id: str) -> tuple[bool, str | None]:
+    """Deletes a finished ingestion job entry, refusing active queued/processing jobs."""
+    with _INGEST_JOBS_LOCK:
+        job = _INGEST_JOBS.get(job_id)
+        if job is None:
+            return False, None
+        status = str(job.get("status", ""))
+        if status not in _TERMINAL_JOB_STATUSES:
+            return False, status
+        _INGEST_JOBS.pop(job_id, None)
+        return True, status
 
 
 async def execute_ingestion_job(

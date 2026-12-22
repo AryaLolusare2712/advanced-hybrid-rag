@@ -6,10 +6,12 @@ from langchain_core.documents import Document
 
 from src.evaluate import (
     EvaluationReport,
+    compute_citation_precision,
     compute_citation_score,
     compute_token_overlap,
     evaluate_rag_pipeline,
     format_markdown_table,
+    load_custom_questions,
     write_markdown_table,
 )
 from src.evaluate import main as eval_main
@@ -246,3 +248,63 @@ def test_write_markdown_table_returns_the_path(tmp_path):
 
     assert written == target
     assert written.read_text(encoding="utf-8").startswith("| Metric | Value |")
+
+
+def test_compute_citation_precision_detects_page_content_mismatch():
+    contexts = [
+        "[Page 1 - report.pdf]\nAcme Q4 revenue reached $12.5 Million.\n\n"
+        "[Page 4 - report.pdf]\nOperating costs fell to $3.1 Million in EMEA."
+    ]
+    accurate = "Acme Q4 revenue reached $12.5 Million [Page 1]."
+    mismatched = "Acme Q4 revenue reached $12.5 Million [Page 4]."
+
+    assert compute_citation_score(accurate, contexts, per_page_check=True) == 1.0
+    assert compute_citation_score(mismatched, contexts, per_page_check=True) == 0.0
+    # Legacy default mode preserves presence-only check behavior
+    assert compute_citation_score(mismatched, contexts) == 1.0
+
+    details = compute_citation_precision(mismatched, contexts)
+    assert details["total_citations"] == 1
+    assert details["aligned_citations"] == 0
+    assert details["mismatched_citations"][0]["reason"] == "number_mismatch_on_page"
+
+
+def test_load_custom_questions_and_cli_flag(tmp_path, monkeypatch):
+    questions_file = tmp_path / "custom_qa.json"
+    questions_file.write_text(
+        json.dumps([{"question": "What was EBITDA?", "ground_truth": "EBITDA margin was 28.5%."}]),
+        encoding="utf-8",
+    )
+    loaded = load_custom_questions(questions_file)
+    assert len(loaded) == 1
+    assert loaded[0]["question"] == "What was EBITDA?"
+
+    out_file = tmp_path / "report.json"
+    captured_questions = []
+
+    def _fake_eval(pipeline, test_cases, use_ragas=False, check_faithfulness=True):
+        captured_questions.extend(test_cases)
+        return EvaluationReport(
+            total_samples=len(test_cases),
+            citation_accuracy=1.0,
+            context_coverage=1.0,
+            lexical_similarity=1.0,
+            metrics={"faithfulness_score": 1.0, "hallucination_rate": 0.0},
+            details=[],
+        )
+
+    monkeypatch.setattr("src.pipeline.RAGPipeline", lambda pdf: object())
+    monkeypatch.setattr("src.evaluate.evaluate_rag_pipeline", _fake_eval)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["src.evaluate", "--questions", str(questions_file), "--output", str(out_file)],
+    )
+
+    eval_main()
+    assert len(captured_questions) == 1
+    assert captured_questions[0]["question"] == "What was EBITDA?"
+
+    bad_file = tmp_path / "invalid.json"
+    bad_file.write_text(json.dumps([{"ground_truth": "missing question"}]), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty 'question'"):
+        load_custom_questions(bad_file)

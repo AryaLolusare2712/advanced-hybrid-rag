@@ -93,6 +93,12 @@ class DocumentEvictionResponse(BaseModel):
     detail: str
 
 
+class JobDeletionResponse(BaseModel):
+    job_id: str
+    deleted: bool
+    detail: str
+
+
 class IngestionJobInfo(BaseModel):
     job_id: str
     status: Literal["queued", "processing", "completed", "failed"]

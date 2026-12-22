@@ -1,0 +1,35 @@
+# Advanced Production Hybrid RAG Engine
+
+> Production Hybrid RAG engine combining table-aware multi-format ingestion, compound-token BM25 + isolated ChromaDB retrieval, query-adaptive RRF/cross-encoder fusion (FlashRank), sentence-level citation verification, and Groq/Ollama streaming via Python SDK, CLI, Streamlit UI, and FastAPI SSE API.
+
+## Documentation & Entry Points
+- [Live Documentation Site](https://shashanks1011.github.io/advanced-hybrid-rag/): Quickstart, architecture diagram, and benchmarks.
+- [REST & SSE API Reference](https://shashanks1011.github.io/advanced-hybrid-rag/api.html): Interactive API overview and endpoint schemas.
+- [API Usage Examples](docs/api-examples.md): Copy-pasteable `curl` and streaming SSE examples for `/upload`, `/query`, `/stream`, `/compare`, `/jobs`, and `/metrics`.
+- [Technical Deep Dive & Benchmarks](docs/blog_hybrid_rag_benchmark.md): Design notes and reproducible 20-query public multi-corpus evaluation (`arXiv:2005.11401` + `IETF RFC 9110`).
+- [Colab CPU Benchmark Notebook](notebooks/benchmark_colab.ipynb): Zero-key reproducible benchmark in Google Colab.
+
+## Installation
+- Core SDK & CLI: `pip install advanced-hybrid-rag`
+- With FastAPI Server: `pip install "advanced-hybrid-rag[api]"`
+- With Streamlit UI: `pip install "advanced-hybrid-rag[ui]"`
+- Everything: `pip install "advanced-hybrid-rag[all]"`
+
+## Python SDK
+- `from hybrid_rag import RAGPipeline, DocumentIngestor, HybridRetrieverBuilder`
+- `RAGPipeline(document_path_or_paths).generate_answer(question, chat_history=None, doc_filter=None)`
+- `RAGPipeline.astream_answer(question, retrieved_docs, chat_history=None)` for native async streaming
+- `RAGPipeline.compare_models(question, targets, chat_history=None, doc_filter=None)` for Groq vs. Ollama comparison
+
+## CLI Commands (`hybrid-rag` & `hybrid-rag-eval`)
+- `hybrid-rag ui` — Start the bundled Streamlit Web UI (`:8501`)
+- `hybrid-rag serve` — Start the FastAPI REST & SSE server (`:8000`)
+- `hybrid-rag query <docs...> -q "<question>" [--filter-files ...] [--json]`
+- `hybrid-rag eval --suite public --top-k 4 --output report.json`
+- `hybrid-rag-eval --pdf data/financial_report.pdf --questions custom_qa.json --output report.json`
+
+## Key FastAPI Endpoints (`src/api.py`)
+- `GET /health`, `GET /health/liveness`, `GET /health/readiness`, `GET /metrics` (JSON or Prometheus)
+- `POST /upload`, `POST /upload/async`, `POST /documents/workspace`, `POST /documents/workspace/async`
+- `GET /jobs`, `GET /jobs/{job_id}`, `DELETE /jobs/{job_id}`
+- `POST /query`, `POST /stream` (SSE), `POST /compare`, `DELETE /documents/{doc_id}`

@@ -615,3 +615,38 @@ def test_load_jsonl_rejects_malformed_line_with_its_number(tmp_path):
 
     with pytest.raises(ValueError, match="Invalid JSON on line 2 of broken.jsonl"):
         DocumentIngestor().load_document(str(jsonl_file))
+
+
+def test_load_html_strips_scripts_styles_and_guards_nesting(tmp_path):
+    html_file = tmp_path / "guide.html"
+    html_file.write_text(
+        """<!doctype html>
+        <html>
+          <head>
+            <title>Q4 &amp; Annual Summary</title>
+            <style>.hidden { display: none; }</style>
+            <script>alert("xss"); var secret = 123;</script>
+          </head>
+          <body>
+            <h1>Acme Corporation</h1>
+            <p>Revenue reached $12.5M in Q4 2025.</p>
+            <noscript>Enable JavaScript to continue.</noscript>
+          </body>
+        </html>""",
+        encoding="utf-8",
+    )
+
+    docs = DocumentIngestor().load_document(str(html_file))
+    assert len(docs) == 1
+    assert docs[0].metadata["format"] == "html"
+    assert docs[0].metadata["title"] == "Q4 & Annual Summary"
+    assert "Acme Corporation" in docs[0].page_content
+    assert "Revenue reached $12.5M in Q4 2025." in docs[0].page_content
+    assert "alert(" not in docs[0].page_content
+    assert "display: none" not in docs[0].page_content
+    assert "Enable JavaScript" not in docs[0].page_content
+
+    deep_html = tmp_path / "bomb.htm"
+    deep_html.write_text("<div>" * 300 + "text" + "</div>" * 300, encoding="utf-8")
+    with pytest.raises(ValueError, match="nesting depth"):
+        DocumentIngestor().load_document(str(deep_html))

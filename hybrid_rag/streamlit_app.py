@@ -461,7 +461,7 @@ def main() -> None:
             """
             <div class="brand-box">
                 <p class="brand-title">Hybrid RAG Studio</p>
-                <p class="brand-subtitle">v1.4.1 | MIT Open Source</p>
+                <p class="brand-subtitle">v1.4.2 | MIT Open Source</p>
             </div>
             """,
             unsafe_allow_html=True,

@@ -10,7 +10,7 @@
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb)
 
-An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
+An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.html`, `.htm`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
 
 It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retrieval (BM25 + ChromaDB)**, **query-adaptive dynamic weighting**, **FlashRank cross-encoder reranking**, **multi-layered security guardrails**, and **Groq / Ollama streaming** via both a **Streamlit Web UI** and a **FastAPI REST / SSE API**.
 
@@ -97,18 +97,61 @@ Set `GROQ_API_KEY` in `.env` (see [`.env.example`](.env.example) for all retriev
 
 ### Launch Options & Python SDK
 
-**1. CLI & Python SDK (`hybrid_rag`)**
+**1. 3-Line Python SDK & CLI Quickstart (`pip install advanced-hybrid-rag`)**
+
+Install the lean core SDK (`advanced-hybrid-rag`), or add optional `[api]`, `[ui]`, or `[all]` extras:
+
 ```bash
-pip install advanced-hybrid-rag
-hybrid-rag ui                  # Launch Streamlit UI (:8501)
-hybrid-rag serve               # Launch FastAPI server (:8000)
-hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?"
+pip install advanced-hybrid-rag            # Core RAG SDK + CLI + Eval
+pip install "advanced-hybrid-rag[all]"     # Include FastAPI server + Streamlit UI
 ```
+
 ```python
 from hybrid_rag import RAGPipeline
 
 pipeline = RAGPipeline("data/financial_report.pdf")
 result = pipeline.generate_answer("What was Q4 2025 revenue?")
+```
+
+```bash
+hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?" --json
+```
+
+<details>
+<summary>Sample JSON output (cited answer, sources, retrieval weights, and citation verification)</summary>
+
+```json
+{
+  "question": "What was Q4 2025 revenue?",
+  "answer": "Acme Corporation recorded a total net revenue of $12.5 Million in Q4 2025 [Page 1].",
+  "sources": [
+    {
+      "file": "financial_report.pdf",
+      "page": 1,
+      "score": 0.9412,
+      "text": "..."
+    }
+  ],
+  "retrieval_meta": {
+    "dense_weight": 0.3,
+    "sparse_weight": 0.7,
+    "retrieval_ms": 18.4
+  },
+  "citation_verification": {
+    "status": "verified",
+    "grounded": true,
+    "cited_pages": [1],
+    "valid_pages": [1],
+    "unverified_pages": []
+  }
+}
+```
+
+</details>
+
+```bash
+hybrid-rag ui                  # Launch Streamlit UI (:8501)
+hybrid-rag serve               # Launch FastAPI server (:8000)
 ```
 
 **2. Streamlit Web UI**
@@ -216,10 +259,13 @@ ruff check .
 ruff format --check .
 ```
 
-Run the end-to-end grounded answer check (requires `GROQ_API_KEY` for live generation; `--output` writes JSON metrics):
+Run the end-to-end grounded answer and custom Q&A evaluation check (requires `GROQ_API_KEY` or `LLM_PROVIDER=ollama` for live generation; `--questions` accepts a JSON array of `{"question": ..., "ground_truth": ...}` items):
 ```bash
 python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_report.json
+python -m src.evaluate --pdf data/financial_report.pdf --questions custom_qa.json --output evaluation_report.json
 ```
+
+Read the architecture & reproducible retrieval notes in [`docs/blog_hybrid_rag_benchmark.md`](docs/blog_hybrid_rag_benchmark.md).
 
 ---
 

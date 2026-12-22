@@ -13,12 +13,12 @@ client = TestClient(app)
 
 
 def test_public_hybrid_rag_namespace_and_cli_version(capsys, tmp_path, monkeypatch):
-    assert hybrid_rag.__version__ == "1.4.1"
+    assert hybrid_rag.__version__ == "1.4.2"
     assert hybrid_rag.RAGPipeline is RAGPipeline
     exit_code = cli.main(["version"])
     assert exit_code == 0
     captured = capsys.readouterr()
-    assert "1.4.1" in captured.out
+    assert "1.4.2" in captured.out
 
     # Verify CLI UI entrypoint resolves bundled hybrid_rag/streamlit_app.py outside a repo checkout
     monkeypatch.chdir(tmp_path)
@@ -226,3 +226,64 @@ def test_async_upload_and_compare_api_endpoints(tmp_path, monkeypatch):
         status_resp = tc.get(f"/jobs/{job_data['job_id']}")
         assert status_resp.status_code == 200
         assert status_resp.json()["status"] in ("queued", "processing", "completed")
+
+
+def test_delete_job_and_ttl_pruning():
+    import time
+
+    from src.api_jobs import prune_expired_jobs
+
+    _INGEST_JOBS.clear()
+    now = time.time()
+    _INGEST_JOBS["job_old_done"] = {
+        "job_id": "job_old_done",
+        "status": "completed",
+        "files": ["old.pdf"],
+        "doc_id": "d_old",
+        "filename": "old.pdf",
+        "pages": 1,
+        "chunks": 1,
+        "error": None,
+        "created_at": now - 7200,
+        "updated_at": now - 7200,
+    }
+    _INGEST_JOBS["job_recent_done"] = {
+        "job_id": "job_recent_done",
+        "status": "completed",
+        "files": ["recent.pdf"],
+        "doc_id": "d_rec",
+        "filename": "recent.pdf",
+        "pages": 1,
+        "chunks": 1,
+        "error": None,
+        "created_at": now - 30,
+        "updated_at": now - 30,
+    }
+    _INGEST_JOBS["job_active"] = {
+        "job_id": "job_active",
+        "status": "processing",
+        "files": ["active.pdf"],
+        "doc_id": None,
+        "filename": "active.pdf",
+        "pages": 0,
+        "chunks": 0,
+        "error": None,
+        "created_at": now - 7200,
+        "updated_at": now - 7200,
+    }
+
+    pruned = prune_expired_jobs(max_age_seconds=3600, now=now)
+    assert pruned == 1
+    assert "job_old_done" not in _INGEST_JOBS
+    assert "job_recent_done" in _INGEST_JOBS
+    assert "job_active" in _INGEST_JOBS
+
+    conflict = client.delete("/jobs/job_active")
+    assert conflict.status_code == 409
+
+    deleted = client.delete("/jobs/job_recent_done")
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+
+    missing = client.delete("/jobs/job_recent_done")
+    assert missing.status_code == 404

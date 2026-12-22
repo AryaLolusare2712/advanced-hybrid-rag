@@ -169,3 +169,117 @@ def test_verify_answer_citations_with_empty_sources():
     assert cited["grounded"] is False
     assert cited["valid_pages"] == []
     assert cited["unverified_pages"] == [1]
+
+
+def test_openai_compatible_native_async_streaming_and_retry(monkeypatch):
+    import asyncio
+
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from src.pipeline import OpenAICompatibleChatModel
+
+    attempts = {"count": 0}
+
+    class _FakeAsyncStreamResponse:
+        def __init__(self, status_code: int, lines: list[str]):
+            self.status_code = status_code
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+                raise httpx.HTTPStatusError("upstream busy", request=req, response=self)
+
+        async def aiter_lines(self):
+            for item in self._lines:
+                yield item
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                return _FakeAsyncStreamResponse(503, [])
+            return _FakeAsyncStreamResponse(
+                200,
+                [
+                    'data: {"choices": [{"delta": {"content": "Revenue "}}]}',
+                    'data: {"choices": [{"delta": {"content": "$12.5M [Page 1]."}}]}',
+                    "data: [DONE]",
+                ],
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    model = OpenAICompatibleChatModel(
+        model_name="llama3.2",
+        base_url="http://localhost:11434/v1",
+        max_retries=2,
+        retry_backoff_seconds=0.0,
+    )
+
+    async def _collect():
+        tokens = []
+        async for chunk in model._astream([HumanMessage(content="What was revenue?")]):
+            tokens.append(chunk.message.content)
+        return tokens
+
+    collected = asyncio.run(_collect())
+    assert attempts["count"] == 2
+    assert "".join(collected) == "Revenue $12.5M [Page 1]."
+
+
+def test_rag_pipeline_chunk_cache_skips_reingestion_and_invalidates(tmp_path, monkeypatch):
+    from src.config import settings
+
+    sample_file = tmp_path / "notes.txt"
+    sample_file.write_text("Acme Q4 2025 net revenue was $12.5 Million.", encoding="utf-8")
+
+    monkeypatch.setattr(settings, "CHROMA_DB_DIR", str(tmp_path / "chroma"))
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(settings, "LLM_MODEL", "llama3.2")
+
+    calls = {"load": 0, "chunk": 0}
+    from src.ingest import DocumentIngestor
+
+    orig_load = DocumentIngestor.load_documents
+    orig_chunk = DocumentIngestor.chunk_documents
+
+    def _spy_load(self, paths):
+        calls["load"] += 1
+        return orig_load(self, paths)
+
+    def _spy_chunk(self, docs):
+        calls["chunk"] += 1
+        return orig_chunk(self, docs)
+
+    monkeypatch.setattr(DocumentIngestor, "load_documents", _spy_load)
+    monkeypatch.setattr(DocumentIngestor, "chunk_documents", _spy_chunk)
+    with patch("src.retriever.HybridRetrieverBuilder") as mock_builder_cls:
+        mock_builder_cls.return_value.get_hybrid_reranked_retriever.return_value = MagicMock()
+
+        pipe1 = RAGPipeline(str(sample_file))
+        assert calls == {"load": 1, "chunk": 1}
+
+        pipe2 = RAGPipeline(str(sample_file))
+        assert calls == {"load": 1, "chunk": 1}
+        assert len(pipe2.chunks) == len(pipe1.chunks)
+        assert pipe2.doc_id == pipe1.doc_id
+
+        monkeypatch.setattr(settings, "CHUNK_SIZE", settings.CHUNK_SIZE + 50)
+        RAGPipeline(str(sample_file))
+        assert calls == {"load": 2, "chunk": 2}
