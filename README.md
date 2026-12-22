@@ -204,7 +204,7 @@ curl -N -X POST "http://localhost:8000/stream" \
 curl -X DELETE "http://localhost:8000/documents/<doc_id>"
 ```
 
-**4. Prebuilt GHCR Container & Docker Compose (UI + API)**
+**4. Prebuilt GHCR Container, Docker Compose & 24/7 Free Cloud Hosting**
 ```bash
 docker pull ghcr.io/shashanks1011/advanced-hybrid-rag:latest
 docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest
@@ -212,7 +212,7 @@ docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-ra
 docker compose up --build
 LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 docker compose --profile ollama up --build
 ```
-Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`.
+Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`. Want **always-on \$0/month hosting (12 GB RAM)** with offline Ollama and HTTPS? Follow the [Oracle Cloud Always Free ARM64 Guide](docs/oracle_cloud_deploy.md).
 
 ---
 

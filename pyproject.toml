@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "pysqlite3-binary; sys_platform == 'linux'",
+    "pysqlite3-binary; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "langchain>=1.4.7",
     "langchain-community>=0.4.2",
     "langchain-core>=1.9.5",
