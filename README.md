@@ -63,7 +63,7 @@ flowchart TD
 
 ## Core Capabilities
 
-- **Multi-Document Workspaces & Table Extraction:** Upload or combine multiple files (`.pdf` with `PyMuPDF` Markdown table reconstruction and optional OCR fallback, `.txt`, `.md`, `.csv`, `.tsv`, `.docx`, `.xlsx`) inside SHA-256 isolated ChromaDB collections with atomic table-preserving chunking and adjacent neighbor context.
+- **Multi-Document Workspaces & Table Extraction:** Upload or combine multiple files (`.pdf` with `PyMuPDF` Markdown table reconstruction and optional OCR fallback, `.txt`, `.md`, `.html`/`.htm`, `.json`/`.jsonl`, `.csv`, `.tsv`, `.docx`, `.xlsx`) inside SHA-256 isolated ChromaDB collections with atomic table-preserving chunking and adjacent neighbor context.
 - **Compound-Token Hybrid Search + FlashRank Fusion:** Preserves technical identifiers (`15.4.9`, `BART-large`, `42.7%`) in BM25, adjusts Dense vs. Sparse weights per query (`0.3/0.7` vs. `0.7/0.3`), blends hybrid RRF rank priors with `FlashRank` cross-encoder scores, and filters low-confidence chunks via `SCORE_THRESHOLD`.
 - **Flexible LLM Providers, Comparison & LRU/TTL Cache:** Supports `Groq` (`llama-3.1-8b-instant`), offline `Ollama`, and any OpenAI-compatible `/v1/chat/completions` server (`LLM_PROVIDER`), side-by-side multi-model comparison (`/compare` and UI toggle), and a thread-safe `OrderedDict` LRU/TTL semantic cache.
 - **Dual Interfaces, Python SDK (`hybrid_rag`), Async Jobs & Audit Export:** Installable Python SDK + `hybrid-rag` CLI (`serve`, `ui`, `query`, `eval`), Streamlit UI (`app.py`) with document-level workspace filtering, live telemetry chips, and Markdown/JSON audit export, plus an async FastAPI service (`src/api.py`) supporting `/upload`, `/upload/async`, `/jobs/{job_id}`, `/query`, `/stream`, `/compare`, `/documents/{doc_id}`, and `/metrics` (JSON & Prometheus).
@@ -74,9 +74,15 @@ flowchart TD
 
 ## Quick Start
 
-### Prerequisites
-- Python 3.11+
-- A free [Groq API Key](https://console.groq.com/keys)
+### Prerequisites & Supported LLM Providers
+- **Python 3.11+** (or Docker)
+- Pick **any** LLM provider below in `.env` (no single provider lock-in):
+
+| Provider | Cost / Key Needed | `.env` Configuration |
+| --- | --- | --- |
+| **Groq** *(default)* | Free [Groq API Key](https://console.groq.com/keys) | `LLM_PROVIDER=groq`, `GROQ_API_KEY=gsk_...` |
+| **Ollama** *(local / Colab)* | **$0 / No API key** | `LLM_PROVIDER=ollama`, `LLM_MODEL=llama3.2` |
+| **OpenAI-Compatible** *(OpenAI, OpenRouter, Together, Gemini, vLLM, LM Studio)* | Your provider key & endpoint | `LLM_PROVIDER=openai_compatible`, `LLM_BASE_URL=https://...`, `LLM_API_KEY=...`, `LLM_MODEL=...` |
 
 ### Local Installation
 
@@ -95,7 +101,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Set `GROQ_API_KEY` in `.env` (see [`.env.example`](.env.example) for all retrieval, chunking, and security tuning variables).
+Configure your chosen LLM provider variables in `.env` (see [`.env.example`](.env.example) for all retrieval, chunking, and security tuning options).
 
 ### Launch Options & Python SDK
 
