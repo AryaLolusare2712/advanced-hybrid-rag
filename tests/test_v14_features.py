@@ -1,0 +1,221 @@
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+from langchain_core.documents import Document
+
+import hybrid_rag
+from hybrid_rag import cli
+from src.api import _INGEST_JOBS, _PIPELINE_REGISTRY, app
+from src.evaluate import compute_faithfulness_score, evaluate_rag_pipeline
+from src.pipeline import RAGPipeline
+
+client = TestClient(app)
+
+
+def test_public_hybrid_rag_namespace_and_cli_version(capsys):
+    assert hybrid_rag.__version__ == "1.4.0"
+    assert hybrid_rag.RAGPipeline is RAGPipeline
+    exit_code = cli.main(["version"])
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "1.4.0" in captured.out
+
+
+def test_faithfulness_scoring_detects_hallucinated_numbers_and_abstention():
+    contexts = ["Acme Corporation recorded Q4 2025 revenue of $12.5 Million and EBITDA margin of 28.5%."]
+    grounded = compute_faithfulness_score(
+        "Acme Corporation recorded Q4 2025 revenue of $12.5 Million [Page 1].",
+        contexts,
+    )
+    assert grounded["faithfulness_score"] == 1.0
+    assert grounded["hallucination_rate"] == 0.0
+    assert grounded["unsupported_claims"] == []
+
+    hallucinated = compute_faithfulness_score(
+        "Acme Corporation recorded Q4 2025 revenue of $99.9 Million [Page 1].",
+        contexts,
+    )
+    assert hallucinated["faithfulness_score"] == 0.0
+    assert hallucinated["hallucination_rate"] == 1.0
+    assert len(hallucinated["unsupported_claims"]) == 1
+
+    abstained = compute_faithfulness_score(
+        "I cannot find sufficient information in the document to answer this question.",
+        contexts,
+    )
+    assert abstained["faithfulness_score"] == 1.0
+    assert abstained["abstained"] is True
+
+
+def test_evaluate_rag_pipeline_includes_faithfulness_metrics():
+    mock_pipe = MagicMock()
+    doc = Document(
+        page_content="[Page 1] Acme Corporation revenue was $12.5 Million in Q4 2025.",
+        metadata={"page_number": 1, "source_file": "report.pdf"},
+    )
+    mock_pipe.retrieve_chunks.return_value = [doc]
+    mock_pipe.stream_answer.return_value = iter(["Acme Corporation revenue was $12.5 Million [Page 1]."])
+    mock_pipe._format_docs.return_value = (
+        "[Page 1 - report.pdf]\nAcme Corporation revenue was $12.5 Million in Q4 2025."
+    )
+
+    report = evaluate_rag_pipeline(
+        mock_pipe,
+        [{"question": "What was revenue?", "ground_truth": "Acme Corporation revenue was $12.5 Million"}],
+        check_faithfulness=True,
+    )
+    assert report.metrics["faithfulness_score"] == 1.0
+    assert report.metrics["hallucination_rate"] == 0.0
+    assert report.details[0]["faithfulness_score"] == 1.0
+
+
+def test_pipeline_doc_filter_and_compare_models(monkeypatch):
+    pipe = object.__new__(RAGPipeline)
+    pipe.doc_id = "multi_doc_1"
+    doc_a = Document(
+        page_content="Alpha revenue was $10M.",
+        metadata={"source_file": "alpha.pdf", "page_number": 1, "doc_id": "doc_a"},
+    )
+    doc_b = Document(
+        page_content="Beta revenue was $20M.",
+        metadata={"source_file": "beta.pdf", "page_number": 2, "doc_id": "doc_b"},
+    )
+
+    mock_retriever = MagicMock()
+    mock_retriever.invoke.return_value = [doc_a, doc_b]
+    pipe.retriever = mock_retriever
+
+    filtered = pipe.retrieve_chunks("revenue", doc_filter=["beta.pdf"])
+    assert len(filtered) == 1
+    assert filtered[0].metadata["source_file"] == "beta.pdf"
+    assert pipe.last_retrieval_meta["doc_filter"] == ["beta.pdf"]
+
+    class FakeLLM:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def __ror__(self, other):
+            return self
+
+        def __or__(self, other):
+            return self
+
+        def invoke(self, _inputs):
+            return f"{self.tag} Beta revenue was $20M [Page 2]."
+
+    class FakeChain:
+        def __init__(self, text: str):
+            self.text = text
+
+        def invoke(self, _inputs):
+            return self.text
+
+    monkeypatch.setattr(
+        pipe,
+        "_build_llm",
+        lambda provider=None, model_name=None, base_url=None, api_key=None: FakeLLM(f"{provider}:{model_name}"),
+    )
+    import src.pipeline as pipeline_mod
+
+    class FakePrompt:
+        def __or__(self, llm_obj):
+            return FakePromptStage(llm_obj.tag)
+
+    class FakePromptStage:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def __or__(self, _parser):
+            return FakeChain(f"{self.tag} Beta revenue was $20M [Page 2].")
+
+    monkeypatch.setattr(pipeline_mod, "QA_SYSTEM_PROMPT", FakePrompt())
+
+    comparison = pipe.compare_models(
+        "What was Beta revenue?",
+        targets=[
+            {"label": "Groq", "provider": "groq", "model": "llama-3.1-8b-instant"},
+            {"label": "Ollama", "provider": "ollama", "model": "llama3.2"},
+        ],
+        doc_filter=["beta.pdf"],
+    )
+    assert len(comparison["comparisons"]) == 2
+    assert "groq:llama-3.1-8b-instant" in comparison["comparisons"][0]["answer"]
+    assert "ollama:llama3.2" in comparison["comparisons"][1]["answer"]
+
+
+def test_async_upload_and_compare_api_endpoints(tmp_path, monkeypatch):
+    _INGEST_JOBS.clear()
+    _PIPELINE_REGISTRY.clear()
+
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "cmp_doc_1"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    mock_pipe.compare_models = MagicMock(
+        return_value={
+            "question": "Compare revenue?",
+            "doc_id": "cmp_doc_1",
+            "sources": [{"file": "financial_report.pdf", "page": 1, "score": 0.91, "text": "Revenue was $12.5M."}],
+            "retrieval_meta": {"dense_weight": 0.5, "sparse_weight": 0.5},
+            "comparisons": [
+                {
+                    "label": "Groq",
+                    "provider": "groq",
+                    "model": "llama-3.1-8b-instant",
+                    "answer": "Revenue was $12.5M [Page 1].",
+                    "latency_ms": 112.5,
+                    "citation_verification": {"status": "verified", "cited_pages": [1], "valid_pages": [1]},
+                    "error": None,
+                }
+            ],
+        }
+    )
+    _PIPELINE_REGISTRY["cmp_doc_1"] = mock_pipe
+
+    resp = client.post(
+        "/compare",
+        json={
+            "question": "Compare revenue?",
+            "doc_id": "cmp_doc_1",
+            "targets": [{"label": "Groq", "provider": "groq", "model": "llama-3.1-8b-instant"}],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["doc_id"] == "cmp_doc_1"
+    assert data["comparisons"][0]["provider"] == "groq"
+
+    bad_job = client.get("/jobs/job_missing_123")
+    assert bad_job.status_code == 404
+
+    import src.api as api_mod
+
+    def _fake_pipeline(path):
+        fake = object.__new__(RAGPipeline)
+        fake.doc_id = "async_doc_1"
+        fake.document_path = str(path)
+        fake.document_paths = [str(path)]
+        fake.metrics = {"document_pages": 1, "chunks_created": 1}
+        return fake
+
+    monkeypatch.setattr(api_mod, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(api_mod, "_REGISTRY_FILE", str(tmp_path / ".registry.json"))
+    monkeypatch.setattr(api_mod, "RAGPipeline", _fake_pipeline)
+
+    with TestClient(app) as tc:
+        up_resp = tc.post(
+            "/upload/async",
+            files={"file": ("async_notes.txt", b"Quarterly revenue increased to $15M.", "text/plain")},
+        )
+        assert up_resp.status_code == 202
+        job_data = up_resp.json()
+        assert job_data["job_id"].startswith("job_")
+        assert job_data["files"] == ["async_notes.txt"]
+
+        jobs_resp = tc.get("/jobs")
+        assert jobs_resp.status_code == 200
+        assert any(item["job_id"] == job_data["job_id"] for item in jobs_resp.json())
+
+        status_resp = tc.get(f"/jobs/{job_data['job_id']}")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["status"] in ("queued", "processing", "completed")

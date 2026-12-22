@@ -599,6 +599,36 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
 
+    workspace_filenames = [Path(p).name for p in doc_paths]
+    selected_doc_filters: list[str] = []
+    if len(workspace_filenames) > 1:
+        selected_doc_filters = st.multiselect(
+            "Filter Query by Document(s)",
+            options=workspace_filenames,
+            default=[],
+            help="Optionally restrict retrieval to specific files within the loaded multi-document workspace.",
+        )
+
+    compare_mode = False
+    target_a_provider = settings.LLM_PROVIDER
+    target_a_model = settings.active_model_name
+    target_b_provider = "ollama"
+    target_b_model = "llama3.2"
+    target_b_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
+
+    with st.expander("Side-by-Side Model Comparison", expanded=False):
+        compare_mode = st.toggle(
+            "Compare two providers/models per query",
+            value=False,
+            help="Retrieve evidence once and compare answers side-by-side (e.g., Groq vs. local Ollama).",
+        )
+        if compare_mode:
+            target_a_provider = st.selectbox("Model A Provider", ["groq", "ollama", "openai_compatible"], index=0)
+            target_a_model = st.text_input("Model A Name", value=settings.GROQ_MODEL)
+            target_b_provider = st.selectbox("Model B Provider", ["ollama", "groq", "openai_compatible"], index=0)
+            target_b_model = st.text_input("Model B Name", value="llama3.2")
+            target_b_url = st.text_input("Model B Base URL (Ollama / OpenAI)", value=target_b_url)
+
     with st.expander("Retrieval & Model Settings", expanded=False):
         adaptive_retrieval = st.toggle(
             "Adaptive Hybrid Weights",
@@ -900,116 +930,182 @@ elif doc_paths and all(os.path.exists(p) for p in doc_paths):
                 try:
                     prior_history = st.session_state.messages[:-1]
                     req_start = time.time()
-                    cached_res = pipeline.get_cached_answer(user_query, prior_history)
-
-                    if cached_res is not None:
-                        full_answer = cached_res["answer"]
-                        st.markdown(full_answer)
-                        gen_elapsed = time.time() - req_start
-                        sources_info = [
+                    if compare_mode:
+                        compare_targets = [
+                            {
+                                "label": f"A ({target_a_provider}: {target_a_model})",
+                                "provider": target_a_provider,
+                                "model": target_a_model,
+                            },
+                            {
+                                "label": f"B ({target_b_provider}: {target_b_model})",
+                                "provider": target_b_provider,
+                                "model": target_b_model,
+                                "base_url": target_b_url,
+                            },
+                        ]
+                        with st.spinner("Retrieving evidence and querying both models side-by-side..."):
+                            comp = pipeline.compare_models(
+                                user_query,
+                                compare_targets,
+                                prior_history,
+                                doc_filter=selected_doc_filters or None,
+                            )
+                        comp_sources = [
                             {
                                 "file": s.get("file", "Document"),
                                 "page": s.get("page", "N/A"),
                                 "score": f"{s['score']:.4f}" if isinstance(s.get("score"), (int, float)) else "N/A",
                                 "text": s.get("text", ""),
                             }
-                            for s in cached_res.get("sources", [])
+                            for s in comp.get("sources", [])
                         ]
-                        cache_label = "Hit (Instant)"
-                        retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
-                    else:
-                        with st.spinner("Retrieving candidates and reranking with FlashRank..."):
-                            docs = pipeline.retrieve_chunks(user_query, prior_history)
-
-                        if not docs:
-                            no_results = "No relevant chunks were found for that question. Try rephrasing it or adjust retrieval settings."
-                            st.warning(no_results)
-                            st.session_state.messages.append({"role": "assistant", "content": no_results})
-                            messages_by_doc[ws_key] = st.session_state.messages
-                            st.stop()
-
-                        sources_info = []
-                        structured_sources = []
-                        for doc in docs:
-                            file_name = doc.metadata.get("source_file", "Document")
-                            page_num = doc.metadata.get("page_number", "N/A")
-                            score = getattr(doc, "relevance_score", None)
-                            sources_info.append(
-                                {
-                                    "file": file_name,
-                                    "page": page_num,
-                                    "score": f"{score:.4f}" if isinstance(score, (int, float)) else "N/A",
-                                    "text": doc.page_content,
-                                }
-                            )
-                            structured_sources.append(
-                                {
-                                    "file": file_name,
-                                    "page": page_num if isinstance(page_num, int) else 1,
-                                    "score": score,
-                                    "text": doc.page_content,
-                                }
-                            )
-
-                        response_generator = pipeline.stream_answer(
-                            user_query,
-                            docs,
-                            prior_history,
-                        )
-                        full_answer = st.write_stream(response_generator)
-                        gen_elapsed = time.time() - req_start
-
-                        pipeline.store_cached_answer(
-                            user_query,
+                        cols = st.columns(len(comp["comparisons"]))
+                        summary_parts = []
+                        for col_obj, entry in zip(cols, comp["comparisons"]):
+                            with col_obj:
+                                st.markdown(f"**{entry['label']}**")
+                                if entry.get("error"):
+                                    st.error(sanitize_error_message(Exception(entry["error"])))
+                                    summary_parts.append(f"**{entry['label']}**: Error")
+                                else:
+                                    st.markdown(entry["answer"])
+                                    st.caption(
+                                        f"Latency: {entry['latency_ms']:.0f} ms | Citations: {entry['citation_verification'].get('status', 'n/a')}"
+                                    )
+                                    summary_parts.append(
+                                        f"**{entry['label']}** ({entry['latency_ms']:.0f} ms):\n{entry['answer']}"
+                                    )
+                        _render_chunk_cards(comp_sources)
+                        combined_md = "\n\n---\n\n".join(summary_parts)
+                        st.session_state.messages.append(
                             {
-                                "answer": str(full_answer).strip(),
-                                "sources": structured_sources,
-                                "retrieved_chunks": docs,
-                                "query": user_query,
-                                "cached": False,
-                            },
-                            prior_history,
+                                "role": "assistant",
+                                "content": combined_md,
+                                "sources": comp_sources,
+                            }
                         )
+                        messages_by_doc[ws_key] = st.session_state.messages
                         usage_tracker["count"] += 1
                         st.session_state.session_queries = session_count + 1
-                        cache_label = "Miss"
-                        retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
+                    else:
+                        cached_res = (
+                            None if selected_doc_filters else pipeline.get_cached_answer(user_query, prior_history)
+                        )
 
-                    pages = sorted({s["page"] for s in sources_info if s["page"] != "N/A"})
-                    pages_str = ", ".join([f"Page {p}" for p in pages])
-                    source_files = sorted({s["file"] for s in sources_info})
-                    files_str = ", ".join([f"`{f}`" for f in source_files])
-                    citation_footer = (
-                        f"\n\n**Sources:** {files_str} ({pages_str})"
-                        if sources_info
-                        else "\n\n**Sources:** `Document` (N/A)"
-                    )
-                    st.markdown(citation_footer)
+                        if cached_res is not None:
+                            full_answer = cached_res["answer"]
+                            st.markdown(full_answer)
+                            gen_elapsed = time.time() - req_start
+                            sources_info = [
+                                {
+                                    "file": s.get("file", "Document"),
+                                    "page": s.get("page", "N/A"),
+                                    "score": f"{s['score']:.4f}" if isinstance(s.get("score"), (int, float)) else "N/A",
+                                    "text": s.get("text", ""),
+                                }
+                                for s in cached_res.get("sources", [])
+                            ]
+                            cache_label = "Hit (Instant)"
+                            retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
+                        else:
+                            with st.spinner("Retrieving candidates and reranking with FlashRank..."):
+                                docs = (
+                                    pipeline.retrieve_chunks(user_query, prior_history, doc_filter=selected_doc_filters)
+                                    if selected_doc_filters
+                                    else pipeline.retrieve_chunks(user_query, prior_history)
+                                )
 
-                    citation_check = verify_answer_citations(str(full_answer), sources_info)
-                    telemetry_data = {
-                        "latency_s": gen_elapsed,
-                        "cache": cache_label,
-                        "chunks": len(sources_info),
-                        "dense_weight": retrieval_meta.get("dense_weight", settings.DENSE_WEIGHT),
-                        "sparse_weight": retrieval_meta.get("sparse_weight", settings.SPARSE_WEIGHT),
-                        "mode": "Adaptive" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Static",
-                        "sub_queries": len(retrieval_meta.get("sub_queries", [user_query])),
-                        "citation_status": citation_check["status"],
-                        "cited_pages": citation_check["cited_pages"],
-                    }
-                    _render_telemetry_chips(telemetry_data)
-                    _render_chunk_cards(sources_info)
+                            if not docs:
+                                no_results = "No relevant chunks were found for that question. Try rephrasing it or adjust retrieval settings."
+                                st.warning(no_results)
+                                st.session_state.messages.append({"role": "assistant", "content": no_results})
+                                messages_by_doc[ws_key] = st.session_state.messages
+                                st.stop()
 
-                    st.session_state.messages.append(
-                        {
-                            "role": "assistant",
-                            "content": str(full_answer) + citation_footer,
-                            "sources": sources_info,
-                            "telemetry": telemetry_data,
+                            sources_info = []
+                            structured_sources = []
+                            for doc in docs:
+                                file_name = doc.metadata.get("source_file", "Document")
+                                page_num = doc.metadata.get("page_number", "N/A")
+                                score = getattr(doc, "relevance_score", None)
+                                sources_info.append(
+                                    {
+                                        "file": file_name,
+                                        "page": page_num,
+                                        "score": f"{score:.4f}" if isinstance(score, (int, float)) else "N/A",
+                                        "text": doc.page_content,
+                                    }
+                                )
+                                structured_sources.append(
+                                    {
+                                        "file": file_name,
+                                        "page": page_num if isinstance(page_num, int) else 1,
+                                        "score": score,
+                                        "text": doc.page_content,
+                                    }
+                                )
+
+                            response_generator = pipeline.stream_answer(
+                                user_query,
+                                docs,
+                                prior_history,
+                            )
+                            full_answer = st.write_stream(response_generator)
+                            gen_elapsed = time.time() - req_start
+
+                            if not selected_doc_filters:
+                                pipeline.store_cached_answer(
+                                    user_query,
+                                    {
+                                        "answer": str(full_answer).strip(),
+                                        "sources": structured_sources,
+                                        "retrieved_chunks": docs,
+                                        "query": user_query,
+                                        "cached": False,
+                                    },
+                                    prior_history,
+                                )
+                            usage_tracker["count"] += 1
+                            st.session_state.session_queries = session_count + 1
+                            cache_label = "Miss" if not selected_doc_filters else "Filtered"
+                            retrieval_meta = getattr(pipeline, "last_retrieval_meta", {})
+
+                        pages = sorted({s["page"] for s in sources_info if s["page"] != "N/A"})
+                        pages_str = ", ".join([f"Page {p}" for p in pages])
+                        source_files = sorted({s["file"] for s in sources_info})
+                        files_str = ", ".join([f"`{f}`" for f in source_files])
+                        citation_footer = (
+                            f"\n\n**Sources:** {files_str} ({pages_str})"
+                            if sources_info
+                            else "\n\n**Sources:** `Document` (N/A)"
+                        )
+                        st.markdown(citation_footer)
+
+                        citation_check = verify_answer_citations(str(full_answer), sources_info)
+                        telemetry_data = {
+                            "latency_s": gen_elapsed,
+                            "cache": cache_label,
+                            "chunks": len(sources_info),
+                            "dense_weight": retrieval_meta.get("dense_weight", settings.DENSE_WEIGHT),
+                            "sparse_weight": retrieval_meta.get("sparse_weight", settings.SPARSE_WEIGHT),
+                            "mode": "Adaptive" if settings.ENABLE_ADAPTIVE_RETRIEVAL else "Static",
+                            "sub_queries": len(retrieval_meta.get("sub_queries", [user_query])),
+                            "citation_status": citation_check["status"],
+                            "cited_pages": citation_check["cited_pages"],
                         }
-                    )
-                    messages_by_doc[ws_key] = st.session_state.messages
+                        _render_telemetry_chips(telemetry_data)
+                        _render_chunk_cards(sources_info)
+
+                        st.session_state.messages.append(
+                            {
+                                "role": "assistant",
+                                "content": str(full_answer) + citation_footer,
+                                "sources": sources_info,
+                                "telemetry": telemetry_data,
+                            }
+                        )
+                        messages_by_doc[ws_key] = st.session_state.messages
                 except Exception as exc:
                     logger.exception("Search or generation failed")
                     safe_error = sanitize_error_message(exc)

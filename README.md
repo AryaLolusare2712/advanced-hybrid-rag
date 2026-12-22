@@ -62,10 +62,10 @@ flowchart TD
 
 - **Multi-Document Workspaces & Table Extraction:** Upload or combine multiple files (`.pdf` with `PyMuPDF` Markdown table reconstruction and optional OCR fallback, `.txt`, `.md`, `.csv`, `.tsv`, `.docx`, `.xlsx`) inside SHA-256 isolated ChromaDB collections with atomic table-preserving chunking and adjacent neighbor context.
 - **Compound-Token Hybrid Search + FlashRank Fusion:** Preserves technical identifiers (`15.4.9`, `BART-large`, `42.7%`) in BM25, adjusts Dense vs. Sparse weights per query (`0.3/0.7` vs. `0.7/0.3`), blends hybrid RRF rank priors with `FlashRank` cross-encoder scores, and filters low-confidence chunks via `SCORE_THRESHOLD`.
-- **Flexible LLM Providers & LRU/TTL Cache:** Supports `Groq` (`llama-3.1-8b-instant`) plus offline `Ollama` and any OpenAI-compatible `/v1/chat/completions` server (`LLM_PROVIDER`), paired with a thread-safe `OrderedDict` LRU/TTL semantic cache.
-- **Dual Interfaces, Streaming Citations & Audit Export:** Streamlit UI (`app.py`) with live telemetry chips, evidence cards, and Markdown/JSON audit export, plus a FastAPI service (`src/api.py`) supporting `/upload`, `/query`, `/stream` (including a final `sources` SSE frame), `/documents/{doc_id}`, `/metrics`, and disk-backed workspace recovery.
+- **Flexible LLM Providers, Comparison & LRU/TTL Cache:** Supports `Groq` (`llama-3.1-8b-instant`), offline `Ollama`, and any OpenAI-compatible `/v1/chat/completions` server (`LLM_PROVIDER`), side-by-side multi-model comparison (`/compare` and UI toggle), and a thread-safe `OrderedDict` LRU/TTL semantic cache.
+- **Dual Interfaces, Python SDK (`hybrid_rag`), Async Jobs & Audit Export:** Installable Python SDK + `hybrid-rag` CLI (`serve`, `ui`, `query`, `eval`), Streamlit UI (`app.py`) with document-level workspace filtering, live telemetry chips, and Markdown/JSON audit export, plus an async FastAPI service (`src/api.py`) supporting `/upload`, `/upload/async`, `/jobs/{job_id}`, `/query`, `/stream`, `/compare`, `/documents/{doc_id}`, and `/metrics` (JSON & Prometheus).
 - **API & Prompt Security Guardrails:** Enforces prompt-injection regex filters, streaming 50 MB upload size guards, CWE-22 path whitelisting, constant-time opt-in `API_AUTH_TOKEN` verification, per-IP sliding-window RPM rate limits, configurable CORS, and zero stack-trace/secret exposure.
-- **Automated Evaluation:** Reproducible 20-query public multi-corpus benchmark (`--suite public`) and custom PDF comparison (`--compare`) in `src/evaluate.py`.
+- **Automated Evaluation & Faithfulness Scoring:** Reproducible 20-query public multi-corpus benchmark (`--suite public`), custom PDF comparison (`--compare`), and sentence-level faithfulness & hallucination checks (`compute_faithfulness_score`) in `src/evaluate.py`.
 
 ---
 
@@ -94,19 +94,33 @@ cp .env.example .env
 
 Set `GROQ_API_KEY` in `.env` (see [`.env.example`](.env.example) for all retrieval, chunking, and security tuning variables).
 
-### Launch Options
+### Launch Options & Python SDK
 
-**1. Streamlit Web UI**
+**1. CLI & Python SDK (`hybrid_rag`)**
+```bash
+pip install -e .
+hybrid-rag ui                  # Launch Streamlit UI (:8501)
+hybrid-rag serve               # Launch FastAPI server (:8000)
+hybrid-rag query data/financial_report.pdf -q "What was Q4 2025 revenue?"
+```
+```python
+from hybrid_rag import RAGPipeline
+
+pipeline = RAGPipeline("data/financial_report.pdf")
+result = pipeline.generate_answer("What was Q4 2025 revenue?")
+```
+
+**2. Streamlit Web UI**
 ```bash
 streamlit run app.py
 ```
 Open `http://localhost:8501`.
 
-**2. FastAPI REST & SSE Server**
+**3. FastAPI REST & SSE Server**
 ```bash
 uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 ```
-Open `http://localhost:8000/docs` for interactive Swagger documentation, or read the full Python & JavaScript client examples in [`docs/api-examples.md`](docs/api-examples.md).
+Open `http://localhost:8000/docs` for interactive Swagger documentation, inspect [`docs/api-examples.md`](docs/api-examples.md), or visit the [documentation site](https://shashanks1011.github.io/advanced-hybrid-rag/).
 
 ```bash
 # Health check & runtime metrics
@@ -130,8 +144,11 @@ curl -N -X POST "http://localhost:8000/stream" \
 curl -X DELETE "http://localhost:8000/documents/<doc_id>"
 ```
 
-**3. Docker Compose (UI + API)**
+**4. Prebuilt GHCR Container & Docker Compose (UI + API)**
 ```bash
+docker pull ghcr.io/shashanks1011/advanced-hybrid-rag:latest
+docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest
+# Or build both UI + API locally:
 docker compose up --build
 ```
 Exposes the Streamlit UI on port `8501` and FastAPI on port `8000`.
@@ -209,10 +226,11 @@ python -m src.evaluate --pdf data/financial_report.pdf --output evaluation_repor
 
 ```text
 .
-├── .github/                  # Workflows (CI, CodeQL, Lint, Docker, Security Audit), Dependabot, Templates
+├── .github/                  # Workflows (CI, CodeQL, Lint, Docker/GHCR, Pages, Release), Dependabot, Templates
 ├── .streamlit/               # Theme and server configuration
 ├── data/                     # Sample financial report and document storage
-├── docs/assets/              # Repository social preview banner and benchmark charts
+├── docs/                     # Static GitHub Pages docs site, API examples, and benchmark assets
+├── hybrid_rag/               # Public Python package namespace and CLI (hybrid-rag)
 ├── notebooks/                # CPU-only Google Colab retrieval benchmark notebook
 ├── scripts/plot_benchmarks.py # Render a saved retrieval comparison as SVG
 ├── src/

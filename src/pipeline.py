@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -5,7 +6,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Generator, Iterator, Sequence
 from time import monotonic, perf_counter, sleep
 from typing import Any
 
@@ -383,16 +384,32 @@ class RAGPipeline:
             "doc_id": self.doc_id,
         }
 
-    def _build_llm(self, max_tokens: int | None = None) -> BaseChatModel:
-        provider = (settings.LLM_PROVIDER or "groq").lower()
+    def _build_llm(
+        self,
+        max_tokens: int | None = None,
+        provider: str | None = None,
+        model_name: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> BaseChatModel:
+        active_provider = (provider or settings.LLM_PROVIDER or "groq").strip().lower()
         target_tokens = max_tokens or settings.MAX_OUTPUT_TOKENS
-        if provider in ("ollama", "openai_compatible"):
-            base_url = settings.LLM_BASE_URL or ("http://localhost:11434/v1" if provider == "ollama" else "")
-            api_key = settings.LLM_API_KEY or ("ollama" if provider == "ollama" else "")
+        if active_provider in ("ollama", "openai_compatible"):
+            resolved_url = (
+                base_url
+                or settings.LLM_BASE_URL
+                or ("http://localhost:11434/v1" if active_provider == "ollama" else "")
+            ).rstrip("/")
+            resolved_key = api_key or settings.LLM_API_KEY or ("ollama" if active_provider == "ollama" else "")
+            resolved_model = (
+                model_name
+                or settings.LLM_MODEL
+                or ("llama3.2" if active_provider == "ollama" else settings.active_model_name)
+            )
             return OpenAICompatibleChatModel(
-                model_name=settings.active_model_name,
-                base_url=base_url,
-                api_key=api_key,
+                model_name=resolved_model,
+                base_url=resolved_url,
+                api_key=resolved_key,
                 temperature=settings.TEMPERATURE,
                 max_tokens=target_tokens,
                 timeout_seconds=settings.LLM_TIMEOUT_SECONDS,
@@ -400,8 +417,8 @@ class RAGPipeline:
             )
 
         return ChatGroq(
-            groq_api_key=settings.GROQ_API_KEY,
-            model_name=settings.GROQ_MODEL,
+            groq_api_key=api_key or settings.GROQ_API_KEY,
+            model_name=model_name or settings.GROQ_MODEL,
             temperature=settings.TEMPERATURE,
             max_tokens=target_tokens,
             timeout=settings.LLM_TIMEOUT_SECONDS,
@@ -499,7 +516,30 @@ class RAGPipeline:
             logger.warning("Query condensation failed, using raw query: %s", exc)
             return user_query.strip()
 
-    def retrieve_chunks(self, query: str, chat_history: list[dict] | None = None) -> list[Any]:
+    @staticmethod
+    def _filter_docs_by_scope(docs: Sequence[Any], doc_filter: Sequence[str] | None) -> list[Any]:
+        """Filters retrieved chunks to specified source filenames or doc_ids."""
+        if not doc_filter:
+            return list(docs)
+        normalized_targets = {str(item).strip().lower() for item in doc_filter if str(item).strip()}
+        if not normalized_targets:
+            return list(docs)
+
+        filtered: list[Any] = []
+        for doc in docs:
+            meta = getattr(doc, "metadata", {}) or {}
+            source_file = os.path.basename(str(meta.get("source_file", ""))).strip().lower()
+            doc_id = str(meta.get("doc_id", "")).strip().lower()
+            if (source_file and source_file in normalized_targets) or (doc_id and doc_id in normalized_targets):
+                filtered.append(doc)
+        return filtered
+
+    def retrieve_chunks(
+        self,
+        query: str,
+        chat_history: list[dict] | None = None,
+        doc_filter: Sequence[str] | None = None,
+    ) -> list[Any]:
         """Retrieve and rerank top matching chunks with metadata."""
         if not query or not str(query).strip():
             return []
@@ -534,6 +574,9 @@ class RAGPipeline:
         else:
             results = self.retriever.invoke(search_query)
 
+        if doc_filter:
+            results = self._filter_docs_by_scope(results, doc_filter)
+
         threshold = float(getattr(settings, "SCORE_THRESHOLD", 0.0) or 0.0)
         filtered_out = 0
         if threshold > 0.0 and results:
@@ -556,6 +599,7 @@ class RAGPipeline:
             "sparse_weight": sparse_w,
             "retrieval_ms": round(elapsed_ms, 2),
             "filtered_low_confidence": filtered_out,
+            "doc_filter": [str(x) for x in doc_filter] if doc_filter else [],
         }
         logger.info(
             "retrieval query='%s' weights=(%.2f/%.2f) sub_queries=%s hits=%s elapsed_ms=%.2f",
@@ -567,6 +611,17 @@ class RAGPipeline:
             elapsed_ms,
         )
         return results
+
+    async def aretrieve_chunks(
+        self,
+        query: str,
+        chat_history: list[dict] | None = None,
+        doc_filter: Sequence[str] | None = None,
+    ) -> list[Any]:
+        """Async wrapper around retrieve_chunks for non-blocking FastAPI execution."""
+        if doc_filter:
+            return await asyncio.to_thread(self.retrieve_chunks, query, chat_history, doc_filter)
+        return await asyncio.to_thread(self.retrieve_chunks, query, chat_history)
 
     def stream_answer(
         self,
@@ -646,3 +701,122 @@ class RAGPipeline:
         self.store_cached_answer(user_query, res, chat_history)
 
         return res
+
+    async def astream_answer(
+        self,
+        user_query: str,
+        retrieved_docs: list,
+        chat_history: list[dict] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """Yields LLM tokens asynchronously without blocking the event loop."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        def _producer() -> None:
+            try:
+                for token in self.stream_answer(user_query, retrieved_docs, chat_history):
+                    loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
+            except Exception as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+        worker = threading.Thread(target=_producer, daemon=True)
+        worker.start()
+
+        while True:
+            kind, payload = await queue.get()
+            if kind == "token":
+                yield payload
+            elif kind == "error":
+                raise payload
+            else:
+                break
+
+    def compare_models(
+        self,
+        user_query: str,
+        targets: Sequence[dict[str, Any]],
+        chat_history: list[dict] | None = None,
+        doc_filter: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Runs shared hybrid retrieval once and compares generation across multiple model/provider targets."""
+        retrieved_docs = self.retrieve_chunks(user_query, chat_history, doc_filter=doc_filter)
+        sources = [
+            {
+                "file": doc.metadata.get("source_file", "Document"),
+                "page": doc.metadata.get("page_number", 1),
+                "score": getattr(doc, "relevance_score", None),
+                "text": doc.page_content,
+            }
+            for doc in retrieved_docs
+        ]
+
+        formatted_context = self._format_docs(retrieved_docs) if retrieved_docs else ""
+        comparisons: list[dict[str, Any]] = []
+        for target in targets:
+            provider = str(target.get("provider", settings.LLM_PROVIDER) or settings.LLM_PROVIDER).strip().lower()
+            model_name = target.get("model") or (
+                settings.GROQ_MODEL if provider == "groq" else (settings.LLM_MODEL or "llama3.2")
+            )
+            label = str(target.get("label") or f"{provider}:{model_name}")
+            base_url = target.get("base_url")
+            api_key = target.get("api_key")
+
+            t_start = perf_counter()
+            if not retrieved_docs:
+                answer_text = "I couldn't find relevant information in the supplied document."
+                comparisons.append(
+                    {
+                        "label": label,
+                        "provider": provider,
+                        "model": str(model_name),
+                        "answer": answer_text,
+                        "latency_ms": round((perf_counter() - t_start) * 1000, 2),
+                        "citation_verification": verify_answer_citations(answer_text, sources),
+                        "error": None,
+                    }
+                )
+                continue
+
+            try:
+                target_llm = self._build_llm(
+                    provider=provider,
+                    model_name=str(model_name),
+                    base_url=base_url,
+                    api_key=api_key,
+                )
+                chain = QA_SYSTEM_PROMPT | target_llm | StrOutputParser()
+                raw_answer = chain.invoke({"context": formatted_context, "question": user_query})
+                answer_text = str(raw_answer).strip()
+                comparisons.append(
+                    {
+                        "label": label,
+                        "provider": provider,
+                        "model": str(model_name),
+                        "answer": answer_text,
+                        "latency_ms": round((perf_counter() - t_start) * 1000, 2),
+                        "citation_verification": verify_answer_citations(answer_text, sources),
+                        "error": None,
+                    }
+                )
+            except Exception as exc:
+                comparisons.append(
+                    {
+                        "label": label,
+                        "provider": provider,
+                        "model": str(model_name),
+                        "answer": "",
+                        "latency_ms": round((perf_counter() - t_start) * 1000, 2),
+                        "citation_verification": {"status": "error", "cited_pages": [], "valid_pages": []},
+                        "error": str(exc),
+                    }
+                )
+
+        return {
+            "question": user_query,
+            "doc_id": getattr(self, "doc_id", "default"),
+            "sources": sources,
+            "retrieval_meta": dict(getattr(self, "last_retrieval_meta", {}) or {}),
+            "comparisons": comparisons,
+        }

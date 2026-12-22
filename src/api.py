@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import logging
@@ -7,7 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -40,7 +41,7 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming read chunk size
 app = FastAPI(
     title="Advanced Production Hybrid RAG Engine API",
     description="Open-source REST & SSE Streaming API for document-grounded hybrid Q&A.",
-    version="1.3.0",
+    version="1.4.0",
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
 )
 
@@ -56,6 +57,9 @@ app.add_middleware(
 # In-memory pipeline registry: doc_id -> RAGPipeline
 _PIPELINE_REGISTRY: dict[str, RAGPipeline] = {}
 _PIPELINE_LOCK = threading.RLock()
+_INGEST_JOBS: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_INGEST_JOBS_LOCK = threading.RLock()
+_MAX_TRACKED_JOBS = 200
 DATA_DIR = os.path.normpath(os.path.abspath("data"))
 _REGISTRY_FILE = os.path.join(DATA_DIR, ".registry.json")
 _REGISTRY_LOCK = threading.Lock()
@@ -279,6 +283,9 @@ class QueryRequest(BaseModel):
     document_paths: list[str] | None = Field(
         None, description="Optional list of filenames inside data/ for multi-doc Q&A"
     )
+    source_files: list[str] | None = Field(
+        None, description="Optional filenames or doc_ids to restrict retrieval within an active multi-doc workspace"
+    )
     chat_history: list[Message] = Field(
         default_factory=list,
         max_length=20,
@@ -341,6 +348,65 @@ class DocumentEvictionResponse(BaseModel):
     doc_id: str
     evicted: bool
     detail: str
+
+
+class IngestionJobInfo(BaseModel):
+    job_id: str
+    status: Literal["queued", "processing", "completed", "failed"]
+    files: list[str] = Field(default_factory=list)
+    doc_id: str | None = None
+    filename: str | None = None
+    pages: int = 0
+    chunks: int = 0
+    error: str | None = None
+    created_at: float
+    updated_at: float
+
+
+class ModelTargetRequest(BaseModel):
+    label: str | None = None
+    provider: Literal["groq", "ollama", "openai_compatible"] = "groq"
+    model: str | None = None
+    base_url: str | None = None
+
+
+class CompareRequest(BaseModel):
+    question: str = Field(..., description="User query to evaluate side-by-side")
+    doc_id: str | None = None
+    document_path: str | None = None
+    document_paths: list[str] | None = None
+    source_files: list[str] | None = None
+    chat_history: list[Message] = Field(default_factory=list, max_length=20)
+    targets: list[ModelTargetRequest] = Field(..., min_length=1, max_length=4)
+
+    @field_validator("question")
+    @classmethod
+    def validate_compare_question(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("Question cannot be empty or whitespace.")
+        sec_result = check_prompt_security(clean, max_length=settings.MAX_QUERY_LENGTH)
+        if not sec_result.is_safe:
+            raise ValueError(sec_result.reason)
+        return clean
+
+
+class ModelComparisonItem(BaseModel):
+    label: str
+    provider: str
+    model: str
+    answer: str
+    latency_ms: float
+    citation_verification: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class CompareResponse(BaseModel):
+    question: str
+    doc_id: str
+    sources: list[SourceItem]
+    retrieval_meta: dict[str, Any] = Field(default_factory=dict)
+    comparisons: list[ModelComparisonItem]
 
 
 def _get_or_create_pipeline(
@@ -573,12 +639,8 @@ def delete_document(doc_id: str):
     )
 
 
-@app.post(
-    "/upload",
-    response_model=DocumentInfo,
-    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
-)
-async def upload_document(file: UploadFile = File(...)):
+async def _save_upload_to_data_dir(file: UploadFile) -> str:
+    """Validates, streams up to MAX_UPLOAD_BYTES, and atomically stores an upload in DATA_DIR."""
     raw_filename = file.filename or "upload.pdf"
     try:
         clean_name = sanitize_upload_filename(raw_filename, SUPPORTED_EXTENSIONS)
@@ -611,7 +673,63 @@ async def upload_document(file: UploadFile = File(...)):
         if os.path.exists(temp_upload_path):
             os.unlink(temp_upload_path)
         raise
+    return destination_path
 
+
+def _store_job_state(job: dict[str, Any]) -> None:
+    with _INGEST_JOBS_LOCK:
+        _INGEST_JOBS[job["job_id"]] = job
+        _INGEST_JOBS.move_to_end(job["job_id"])
+        while len(_INGEST_JOBS) > _MAX_TRACKED_JOBS:
+            _INGEST_JOBS.popitem(last=False)
+
+
+async def _run_ingestion_job(job_id: str, target_paths: list[str], count_upload: bool) -> None:
+    with _INGEST_JOBS_LOCK:
+        job = _INGEST_JOBS.get(job_id)
+        if job is None:
+            return
+        job["status"] = "processing"
+        job["updated_at"] = time.time()
+
+    try:
+        arg = target_paths[0] if len(target_paths) == 1 else target_paths
+        pipeline = await run_in_threadpool(RAGPipeline, arg)
+        with _PIPELINE_LOCK:
+            _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
+        _persist_registry_entry(pipeline.doc_id, target_paths)
+        if count_upload:
+            with _METRICS_LOCK:
+                _API_METRICS["total_uploads"] += 1
+        info = _build_document_info(pipeline.doc_id, pipeline)
+        with _INGEST_JOBS_LOCK:
+            job = _INGEST_JOBS[job_id]
+            job.update(
+                {
+                    "status": "completed",
+                    "doc_id": info.doc_id,
+                    "filename": info.filename,
+                    "files": info.files,
+                    "pages": info.pages,
+                    "chunks": info.chunks,
+                    "updated_at": time.time(),
+                }
+            )
+    except Exception as exc:
+        logger.exception("Async ingestion job %s failed", job_id)
+        safe_msg = _public_api_error_message(exc, "Failed to process uploaded document.")
+        with _INGEST_JOBS_LOCK:
+            job = _INGEST_JOBS[job_id]
+            job.update({"status": "failed", "error": safe_msg, "updated_at": time.time()})
+
+
+@app.post(
+    "/upload",
+    response_model=DocumentInfo,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
+async def upload_document(file: UploadFile = File(...)):
+    destination_path = await _save_upload_to_data_dir(file)
     try:
         pipeline = await run_in_threadpool(RAGPipeline, destination_path)
         with _PIPELINE_LOCK:
@@ -628,6 +746,77 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
 
+@app.post(
+    "/upload/async",
+    status_code=202,
+    response_model=IngestionJobInfo,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
+async def upload_document_async(file: UploadFile = File(...)):
+    destination_path = await _save_upload_to_data_dir(file)
+    now = time.time()
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "files": [os.path.basename(destination_path)],
+        "doc_id": None,
+        "filename": os.path.basename(destination_path),
+        "pages": 0,
+        "chunks": 0,
+        "error": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    _store_job_state(job)
+    asyncio.create_task(_run_ingestion_job(job_id, [destination_path], count_upload=True))
+    return IngestionJobInfo(**job)
+
+
+@app.post(
+    "/documents/workspace/async",
+    status_code=202,
+    response_model=IngestionJobInfo,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
+async def create_workspace_async(req: WorkspaceRequest):
+    safe_targets = [get_safe_data_path(p) for p in req.document_paths]
+    now = time.time()
+    job_id = f"job_{uuid.uuid4().hex[:12]}"
+    filenames = [os.path.basename(p) for p in safe_targets]
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "files": filenames,
+        "doc_id": None,
+        "filename": filenames[0] if filenames else None,
+        "pages": 0,
+        "chunks": 0,
+        "error": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    _store_job_state(job)
+    asyncio.create_task(_run_ingestion_job(job_id, safe_targets, count_upload=False))
+    return IngestionJobInfo(**job)
+
+
+@app.get("/jobs", response_model=list[IngestionJobInfo], dependencies=[Depends(verify_api_auth)])
+def list_ingestion_jobs():
+    with _INGEST_JOBS_LOCK:
+        items = list(_INGEST_JOBS.values())
+    return [IngestionJobInfo(**item) for item in reversed(items)]
+
+
+@app.get("/jobs/{job_id}", response_model=IngestionJobInfo, dependencies=[Depends(verify_api_auth)])
+def get_ingestion_job(job_id: str):
+    with _INGEST_JOBS_LOCK:
+        item = _INGEST_JOBS.get(job_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return IngestionJobInfo(**item)
+
+
 def _record_query_metric(elapsed_ms: float, cached: bool) -> None:
     clamped_ms = max(0.0, float(elapsed_ms))
     with _METRICS_LOCK:
@@ -642,18 +831,55 @@ def _record_query_metric(elapsed_ms: float, cached: bool) -> None:
             _API_METRICS["cache_hits"] += 1
 
 
+def _run_scoped_query_sync(
+    pipeline: RAGPipeline,
+    question: str,
+    history_dicts: list[dict[str, str]],
+    source_files: list[str] | None,
+) -> dict[str, Any]:
+    if not source_files:
+        return pipeline.generate_answer(question, history_dicts)
+
+    docs = pipeline.retrieve_chunks(question, history_dicts, doc_filter=source_files)
+    if not docs:
+        return {
+            "answer": "I couldn't find relevant information in the supplied document.",
+            "sources": [],
+            "retrieved_chunks": [],
+            "query": question,
+            "cached": False,
+        }
+    sources = [
+        {
+            "file": doc.metadata.get("source_file", "Document"),
+            "page": doc.metadata.get("page_number", 1),
+            "score": getattr(doc, "relevance_score", None),
+            "text": doc.page_content,
+        }
+        for doc in docs
+    ]
+    answer = "".join(pipeline.stream_answer(question, docs, history_dicts)).strip()
+    return {
+        "answer": answer,
+        "sources": sources,
+        "retrieved_chunks": docs,
+        "query": question,
+        "cached": False,
+    }
+
+
 @app.post(
     "/query",
     response_model=QueryResponse,
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
-def query_document(req: QueryRequest):
-    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path, req.document_paths)
+async def query_document(req: QueryRequest):
+    pipeline = await run_in_threadpool(_get_or_create_pipeline, req.doc_id, req.document_path, req.document_paths)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
 
     start = time.perf_counter()
     try:
-        res = pipeline.generate_answer(req.question, history_dicts)
+        res = await run_in_threadpool(_run_scoped_query_sync, pipeline, req.question, history_dicts, req.source_files)
     except Exception as exc:
         logger.exception("Query execution failed")
         raise HTTPException(
@@ -688,19 +914,80 @@ def query_document(req: QueryRequest):
 
 
 @app.post(
+    "/compare",
+    response_model=CompareResponse,
+    dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
+)
+async def compare_document_models(req: CompareRequest):
+    pipeline = await run_in_threadpool(_get_or_create_pipeline, req.doc_id, req.document_path, req.document_paths)
+    history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
+    targets = [t.model_dump() for t in req.targets]
+    try:
+        comp = await run_in_threadpool(
+            pipeline.compare_models,
+            req.question,
+            targets,
+            history_dicts,
+            req.source_files,
+        )
+    except Exception as exc:
+        logger.exception("Model comparison failed")
+        raise HTTPException(
+            status_code=502,
+            detail=_public_api_error_message(exc, "Model comparison failed."),
+        )
+
+    items = []
+    for entry in comp["comparisons"]:
+        safe_err = (
+            _public_api_error_message(Exception(entry["error"]), "Target model execution failed.")
+            if entry.get("error")
+            else None
+        )
+        items.append(
+            ModelComparisonItem(
+                label=entry["label"],
+                provider=entry["provider"],
+                model=entry["model"],
+                answer=entry["answer"],
+                latency_ms=entry["latency_ms"],
+                citation_verification=entry["citation_verification"],
+                error=safe_err,
+            )
+        )
+
+    sources = [
+        SourceItem(
+            file=s["file"],
+            page=int(s.get("page", 1) or 1),
+            score=s.get("score"),
+            text=s["text"],
+        )
+        for s in comp["sources"]
+    ]
+    return CompareResponse(
+        question=req.question,
+        doc_id=comp["doc_id"],
+        sources=sources,
+        retrieval_meta=comp["retrieval_meta"],
+        comparisons=items,
+    )
+
+
+@app.post(
     "/stream",
     dependencies=[Depends(verify_api_auth), Depends(enforce_rate_limit)],
 )
-def stream_document_query(req: QueryRequest):
-    pipeline = _get_or_create_pipeline(req.doc_id, req.document_path, req.document_paths)
+async def stream_document_query(req: QueryRequest):
+    pipeline = await run_in_threadpool(_get_or_create_pipeline, req.doc_id, req.document_path, req.document_paths)
     history_dicts = [{"role": m.role, "content": m.content} for m in req.chat_history]
     start = time.perf_counter()
 
     get_cached = getattr(pipeline, "get_cached_answer", None)
-    cached_res = get_cached(req.question, history_dicts) if callable(get_cached) else None
+    cached_res = get_cached(req.question, history_dicts) if (callable(get_cached) and not req.source_files) else None
     if cached_res is not None:
 
-        def cached_event_generator():
+        async def cached_event_generator():
             answer_text = str(cached_res.get("answer", ""))
             if answer_text:
                 yield f"data: {json.dumps({'token': answer_text})}\n\n"
@@ -722,7 +1009,12 @@ def stream_document_query(req: QueryRequest):
         return StreamingResponse(cached_event_generator(), media_type="text/event-stream")
 
     try:
-        retrieved_docs = pipeline.retrieve_chunks(req.question, history_dicts)
+        if req.source_files:
+            retrieved_docs = await run_in_threadpool(
+                pipeline.retrieve_chunks, req.question, history_dicts, doc_filter=req.source_files
+            )
+        else:
+            retrieved_docs = await run_in_threadpool(pipeline.retrieve_chunks, req.question, history_dicts)
     except Exception as exc:
         logger.exception("Streaming retrieval failed")
         raise HTTPException(
@@ -730,10 +1022,10 @@ def stream_document_query(req: QueryRequest):
             detail=_public_api_error_message(exc, "Query retrieval failed."),
         )
 
-    def event_generator():
+    async def event_generator():
         streamed_parts: list[str] = []
         try:
-            for token in pipeline.stream_answer(req.question, retrieved_docs, history_dicts):
+            async for token in pipeline.astream_answer(req.question, retrieved_docs, history_dicts):
                 streamed_parts.append(token)
                 yield f"data: {json.dumps({'token': token})}\n\n"
 
@@ -750,7 +1042,7 @@ def stream_document_query(req: QueryRequest):
 
             full_answer = "".join(streamed_parts).strip()
             store_cached = getattr(pipeline, "store_cached_answer", None)
-            if retrieved_docs and full_answer and callable(store_cached):
+            if retrieved_docs and full_answer and callable(store_cached) and not req.source_files:
                 store_cached(
                     req.question,
                     {

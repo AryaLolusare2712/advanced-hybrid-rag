@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Advanced Production Hybrid RAG Engine</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111a2e;
+      --surface-2: #18233d;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --code-bg: #070c17;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 17, 32, 0.85);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .nav {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 0.9rem 1.5rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 1.05rem; color: var(--text); }
+    .nav-links { display: flex; gap: 1.25rem; font-size: 0.92rem; }
+    main { max-width: 1080px; margin: 0 auto; padding: 2.5rem 1.5rem 4rem; }
+    .hero {
+      padding: 2.5rem;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: linear-gradient(145deg, rgba(24, 35, 61, 0.92), rgba(15, 23, 42, 0.96));
+      margin-bottom: 2rem;
+    }
+    .hero h1 { margin: 0 0 0.75rem; font-size: 2.2rem; line-height: 1.2; }
+    .hero p { margin: 0 0 1.4rem; color: var(--muted); max-width: 780px; font-size: 1.05rem; }
+    .cta-row { display: flex; gap: 0.8rem; flex-wrap: wrap; }
+    .btn {
+      display: inline-block;
+      padding: 0.6rem 1.1rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .btn.primary { background: var(--accent); color: #082f49; border-color: transparent; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 1rem;
+      margin: 1.5rem 0 2.5rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.2rem;
+    }
+    .card h3 { margin: 0 0 0.4rem; font-size: 1rem; color: var(--accent-2); }
+    .card p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+    section { margin-bottom: 2.5rem; }
+    h2 { font-size: 1.45rem; margin: 0 0 0.8rem; border-bottom: 1px solid var(--border); padding-bottom: 0.45rem; }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      color: #e2e8f0;
+    }
+    .chart-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem;
+      text-align: center;
+    }
+    .chart-box img { max-width: 100%; height: auto; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 0.75rem; font-size: 0.92rem; }
+    th, td { padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--accent); font-weight: 600; background: var(--surface); }
+    footer {
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      text-align: center;
+      padding: 1.5rem;
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav class="nav">
+      <span class="brand">Advanced Production Hybrid RAG Engine</span>
+      <div class="nav-links">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="api.html">REST &amp; SSE API</a>
+        <a href="https://github.com/ShashankS1011/advanced-hybrid-rag">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Explainable Hybrid RAG for Complex Documents</h1>
+      <p>
+        Open-source Python RAG engine combining layout-aware ingestion across 9 file formats, SHA-256 isolated
+        ChromaDB collections, adaptive BM25 + dense fusion, FlashRank cross-encoder reranking, citation verification,
+        and Groq/Ollama streaming.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://colab.research.google.com/github/ShashankS1011/advanced-hybrid-rag/blob/main/notebooks/benchmark_colab.ipynb">Run CPU Benchmark in Colab</a>
+        <a class="btn" href="api.html">Explore API Reference</a>
+        <a class="btn" href="https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22">Good First Issues</a>
+      </div>
+    </section>
+
+    <div class="grid">
+      <div class="card">
+        <h3>Adaptive Hybrid Search</h3>
+        <p>Preserves numeric and code identifiers in BM25 while shifting dense vs. sparse ensemble weights per query intent.</p>
+      </div>
+      <div class="card">
+        <h3>Cross-Encoder + RRF Fusion</h3>
+        <p>Blends retrieval rank priors with FlashRank TinyBERT scores, low-confidence filtering, and adjacent chunk context.</p>
+      </div>
+      <div class="card">
+        <h3>Async FastAPI + Streamlit UI</h3>
+        <p>Non-blocking SSE streaming, background ingestion jobs, document-scoped filtering, and side-by-side Groq vs. Ollama comparison.</p>
+      </div>
+      <div class="card">
+        <h3>Faithfulness &amp; Security</h3>
+        <p>Sentence-level hallucination checks, `[Page X]` citation audit, constant-time API auth, RPM rate limits, and sanitized error handling.</p>
+      </div>
+    </div>
+
+    <section id="quickstart">
+      <h2>Quickstart</h2>
+      <p>Use the <code>hybrid_rag</code> Python SDK, CLI, or prebuilt container image:</p>
+      <pre><code># 1. Install and launch CLI
+pip install -e .
+hybrid-rag version
+hybrid-rag serve --port 8000
+hybrid-rag ui --port 8501
+
+# 2. Python SDK
+from hybrid_rag import RAGPipeline
+pipe = RAGPipeline("data/financial_report.pdf")
+res = pipe.generate_answer("What was Q4 2025 revenue?")
+
+# 3. Prebuilt GHCR image (Linux/macOS/Windows)
+docker pull ghcr.io/shashanks1011/advanced-hybrid-rag:latest
+docker run -p 8501:8501 --env-file .env ghcr.io/shashanks1011/advanced-hybrid-rag:latest</code></pre>
+    </section>
+
+    <section id="architecture">
+      <h2>Retrieval &amp; Serving Pipeline</h2>
+      <div class="chart-box">
+        <svg viewBox="0 0 940 170" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Hybrid RAG Architecture Flow">
+          <rect width="940" height="170" fill="#0b1120" rx="10"/>
+          <g font-family="Segoe UI, sans-serif" font-size="13" fill="#f8fafc" text-anchor="middle">
+            <rect x="18" y="45" width="135" height="72" rx="10" fill="#18233d" stroke="#38bdf8"/>
+            <text x="85" y="77" font-weight="600">Ingestion</text>
+            <text x="85" y="97" fill="#94a3b8" font-size="11">PyMuPDF + Tables</text>
+
+            <line x1="153" y1="81" x2="188" y2="81" stroke="#38bdf8" stroke-width="2"/>
+            <rect x="188" y="45" width="150" height="72" rx="10" fill="#18233d" stroke="#38bdf8"/>
+            <text x="263" y="77" font-weight="600">Dual Indexing</text>
+            <text x="263" y="97" fill="#94a3b8" font-size="11">BM25 + ChromaDB</text>
+
+            <line x1="338" y1="81" x2="373" y2="81" stroke="#38bdf8" stroke-width="2"/>
+            <rect x="373" y="45" width="165" height="72" rx="10" fill="#18233d" stroke="#34d399"/>
+            <text x="455" y="77" font-weight="600">Adaptive Fusion</text>
+            <text x="455" y="97" fill="#94a3b8" font-size="11">Query Intent + RRF</text>
+
+            <line x1="538" y1="81" x2="573" y2="81" stroke="#34d399" stroke-width="2"/>
+            <rect x="573" y="45" width="155" height="72" rx="10" fill="#18233d" stroke="#34d399"/>
+            <text x="650" y="77" font-weight="600">FlashRank</text>
+            <text x="650" y="97" fill="#94a3b8" font-size="11">TinyBERT Cross-Encoder</text>
+
+            <line x1="728" y1="81" x2="763" y2="81" stroke="#38bdf8" stroke-width="2"/>
+            <rect x="763" y="45" width="158" height="72" rx="10" fill="#18233d" stroke="#38bdf8"/>
+            <text x="842" y="77" font-weight="600">Grounded LLM</text>
+            <text x="842" y="97" fill="#94a3b8" font-size="11">Groq / Ollama + Citations</text>
+          </g>
+        </svg>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <h2>Public Multi-Corpus Retrieval Benchmark (20 Queries, Top-4)</h2>
+      <p>Evaluated across Lewis et al. (arXiv:2005.11401) and IETF HTTP Semantics (RFC 9110) with zero LLM API calls required.</p>
+      <div class="chart-box">
+        <img src="assets/public_benchmark.svg" alt="Public multi-corpus retrieval benchmark chart" />
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Retrieval Strategy</th>
+            <th>Evidence Recall@4</th>
+            <th>Rank-1 Hit@4</th>
+            <th>MRR@4</th>
+            <th>Missed</th>
+            <th>Avg Latency</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>BM25-Only (Lexical, Compound Tokens)</td><td>75.00%</td><td>60.00%</td><td>0.6667</td><td>5 / 20</td><td>2.58 ms</td></tr>
+          <tr><td>Dense-Only (all-MiniLM-L6-v2 + Chroma)</td><td>60.00%</td><td>45.00%</td><td>0.5000</td><td>8 / 20</td><td>15.73 ms</td></tr>
+          <tr><td>Static Hybrid (BM25 + Dense, 0.5 / 0.5)</td><td>75.00%</td><td>45.00%</td><td>0.5292</td><td>5 / 20</td><td>18.63 ms</td></tr>
+          <tr><td><strong>Adaptive Hybrid + FlashRank Fusion</strong></td><td><strong>80.00%</strong></td><td><strong>55.00%</strong></td><td><strong>0.6250</strong></td><td><strong>4 / 20</strong></td><td>70.41 ms</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <footer>
+    Advanced Production Hybrid RAG Engine &middot; MIT License &middot; <a href="https://github.com/ShashankS1011/advanced-hybrid-rag">Repository</a>
+  </footer>
+</body>
+</html>

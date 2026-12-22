@@ -81,12 +81,17 @@ class EvaluationSample:
     predicted_answer: str = ""
     contexts: list[str] = None
     citations: list[int] = None
+    faithfulness_score: float = 0.0
+    hallucination_rate: float = 0.0
+    unsupported_claims: list[str] = None
 
     def __post_init__(self):
         if self.contexts is None:
             self.contexts = []
         if self.citations is None:
             self.citations = []
+        if self.unsupported_claims is None:
+            self.unsupported_claims = []
 
 
 @dataclass
@@ -97,6 +102,106 @@ class EvaluationReport:
     lexical_similarity: float
     metrics: dict[str, float]
     details: list[dict[str, Any]]
+
+
+_FAITHFULNESS_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "their",
+        "this",
+        "to",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+
+def compute_faithfulness_score(answer: str, retrieved_contexts: list[str]) -> dict[str, Any]:
+    """Scores sentence-level groundedness and detects unsupported numeric/factual claims."""
+    clean_answer = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", answer or "", flags=re.IGNORECASE).strip()
+    if not clean_answer:
+        return {
+            "faithfulness_score": 0.0,
+            "hallucination_rate": 1.0,
+            "supported_sentences": 0,
+            "total_sentences": 0,
+            "unsupported_claims": [],
+            "abstained": False,
+        }
+
+    lowered = clean_answer.lower()
+    if "cannot find sufficient information" in lowered or "couldn't find relevant information" in lowered:
+        return {
+            "faithfulness_score": 1.0,
+            "hallucination_rate": 0.0,
+            "supported_sentences": 1,
+            "total_sentences": 1,
+            "unsupported_claims": [],
+            "abstained": True,
+        }
+
+    context_blob = " ".join(retrieved_contexts or []).lower()
+    context_tokens = set(re.findall(r"[a-z0-9]+", context_blob))
+    context_numbers = set(re.findall(r"\d+(?:\.\d+)?", context_blob))
+
+    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", clean_answer) if len(s.strip()) >= 8]
+    if not raw_sentences:
+        raw_sentences = [clean_answer]
+
+    supported = 0
+    unsupported_claims: list[str] = []
+    for sentence in raw_sentences:
+        sent_numbers = set(re.findall(r"\d+(?:\.\d+)?", sentence))
+        if sent_numbers and not sent_numbers.issubset(context_numbers):
+            unsupported_claims.append(sentence)
+            continue
+
+        content_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", sentence.lower())
+            if len(tok) >= 3 and tok not in _FAITHFULNESS_STOPWORDS
+        ]
+        if not content_tokens:
+            supported += 1
+            continue
+
+        matched = sum(1 for tok in content_tokens if tok in context_tokens)
+        if (matched / len(content_tokens)) >= 0.35:
+            supported += 1
+        else:
+            unsupported_claims.append(sentence)
+
+    total = len(raw_sentences)
+    score = round(supported / total, 4) if total else 0.0
+    return {
+        "faithfulness_score": score,
+        "hallucination_rate": round(1.0 - score, 4),
+        "supported_sentences": supported,
+        "total_sentences": total,
+        "unsupported_claims": unsupported_claims,
+        "abstained": False,
+    }
 
 
 def compute_citation_score(predicted_answer: str, retrieved_contexts: list[str]) -> float:
@@ -132,11 +237,13 @@ def evaluate_rag_pipeline(
     pipeline: Any,
     test_cases: list[dict[str, str]],
     use_ragas: bool = False,
+    check_faithfulness: bool = True,
 ) -> EvaluationReport:
     """Evaluates the RAG pipeline using ground-truth test cases."""
     samples: list[EvaluationSample] = []
     citation_scores = []
     overlap_scores = []
+    faithfulness_scores = []
 
     for item in test_cases:
         question = item["question"]
@@ -158,9 +265,16 @@ def evaluate_rag_pipeline(
         cited_pages = [int(p) for p in re.findall(r"\[Page\s+(\d+)\]", predicted, re.IGNORECASE)]
         cit_score = compute_citation_score(predicted, [pipeline._format_docs(retrieved_docs)])
         overlap = compute_token_overlap(ground_truth, predicted) if ground_truth else 1.0
+        faith_res = (
+            compute_faithfulness_score(predicted, contexts)
+            if check_faithfulness
+            else {"faithfulness_score": 0.0, "hallucination_rate": 0.0, "unsupported_claims": []}
+        )
 
         citation_scores.append(cit_score)
         overlap_scores.append(overlap)
+        if check_faithfulness:
+            faithfulness_scores.append(faith_res["faithfulness_score"])
 
         sample = EvaluationSample(
             question=question,
@@ -168,18 +282,27 @@ def evaluate_rag_pipeline(
             predicted_answer=predicted,
             contexts=contexts,
             citations=cited_pages,
+            faithfulness_score=faith_res["faithfulness_score"],
+            hallucination_rate=faith_res["hallucination_rate"],
+            unsupported_claims=faith_res["unsupported_claims"],
         )
         samples.append(sample)
 
     avg_citation = sum(citation_scores) / len(citation_scores) if citation_scores else 0.0
     avg_overlap = sum(overlap_scores) / len(overlap_scores) if overlap_scores else 0.0
     avg_coverage = sum(1.0 for s in samples if s.contexts) / len(samples) if samples else 0.0
+    avg_faithfulness = (
+        sum(faithfulness_scores) / len(faithfulness_scores) if (check_faithfulness and faithfulness_scores) else 0.0
+    )
 
     metrics = {
         "citation_accuracy": round(avg_citation, 4),
         "lexical_overlap": round(avg_overlap, 4),
         "retrieval_hit_rate": round(avg_coverage, 4),
     }
+    if check_faithfulness:
+        metrics["faithfulness_score"] = round(avg_faithfulness, 4)
+        metrics["hallucination_rate"] = round(max(0.0, 1.0 - avg_faithfulness), 4)
 
     # Optional Ragas evaluation if available
     if use_ragas and samples:
@@ -614,6 +737,11 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate RAG Pipeline on sample benchmarks")
     parser.add_argument("--pdf", default="data/financial_report.pdf", help="Path to evaluation PDF")
     parser.add_argument("--ragas", action="store_true", help="Run Ragas metrics if available")
+    parser.add_argument(
+        "--no-faithfulness",
+        action="store_true",
+        help="Disable sentence-level faithfulness and hallucination checks in single-suite evaluation",
+    )
     parser.add_argument("--compare", action="store_true", help="Benchmark Dense-Only vs Hybrid vs Adaptive FlashRank")
     parser.add_argument(
         "--suite",
@@ -677,13 +805,21 @@ def main():
     pipeline = RAGPipeline(args.pdf)
 
     print("Running evaluation on benchmark questions...")
-    report = evaluate_rag_pipeline(pipeline, SAMPLE_BENCHMARK, use_ragas=args.ragas)
+    report = evaluate_rag_pipeline(
+        pipeline,
+        SAMPLE_BENCHMARK,
+        use_ragas=args.ragas,
+        check_faithfulness=not args.no_faithfulness,
+    )
 
     print("\n--- Evaluation Results ---")
     print(f"Total Questions Evaluated: {report.total_samples}")
     print(f"Citation Accuracy:        {report.citation_accuracy:.2%}")
     print(f"Retrieval Hit Rate:       {report.context_coverage:.2%}")
     print(f"Lexical Overlap Score:    {report.lexical_similarity:.2%}")
+    if "faithfulness_score" in report.metrics:
+        print(f"Faithfulness Score:       {report.metrics['faithfulness_score']:.2%}")
+        print(f"Hallucination Rate:       {report.metrics['hallucination_rate']:.2%}")
     print(f"Detailed Metrics:         {report.metrics}")
 
     with open(args.output, "w", encoding="utf-8") as f:
