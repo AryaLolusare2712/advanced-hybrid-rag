@@ -105,6 +105,14 @@ class QueryCache:
             self.hits = 0
             self.misses = 0
 
+    def evict_doc(self, doc_id: str) -> int:
+        """Removes all cached entries for a specific document or workspace ID."""
+        with self._lock:
+            stale_keys = [key for key in self._cache if key[0] == doc_id]
+            for key in stale_keys:
+                self._cache.pop(key, None)
+            return len(stale_keys)
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             total = self.hits + self.misses

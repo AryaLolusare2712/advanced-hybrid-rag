@@ -289,6 +289,13 @@ class HybridRetrieverBuilder:
             return ensemble
 
         try:
+            from flashrank import Ranker
+
+            FlashrankRerank.model_rebuild(_types_namespace={"Ranker": Ranker})
+        except Exception:
+            pass
+
+        try:
             compressor = FlashrankRerank(
                 model=settings.RERANK_MODEL,
                 top_n=min(max(12, settings.RERANK_TOP_N * 3), len(self.documents)),

@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -39,7 +40,7 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming read chunk size
 app = FastAPI(
     title="Advanced Production Hybrid RAG Engine API",
     description="Open-source REST & SSE Streaming API for document-grounded hybrid Q&A.",
-    version="1.2.0",
+    version="1.3.0",
     license_info={"name": "MIT", "url": "https://opensource.org/licenses/MIT"},
 )
 
@@ -559,6 +560,7 @@ def delete_document(doc_id: str):
     with _PIPELINE_LOCK:
         in_memory = _PIPELINE_REGISTRY.pop(doc_id, None) is not None
     on_disk = _remove_persisted_registry_entry(doc_id)
+    RAGPipeline._shared_cache.evict_doc(doc_id)
     if not in_memory and not on_disk:
         raise HTTPException(
             status_code=404,
@@ -611,7 +613,7 @@ async def upload_document(file: UploadFile = File(...)):
         raise
 
     try:
-        pipeline = RAGPipeline(destination_path)
+        pipeline = await run_in_threadpool(RAGPipeline, destination_path)
         with _PIPELINE_LOCK:
             _PIPELINE_REGISTRY[pipeline.doc_id] = pipeline
         _persist_registry_entry(pipeline.doc_id, [destination_path])
@@ -707,6 +709,7 @@ def stream_document_query(req: QueryRequest):
                     "file": s.get("file", "Document"),
                     "page": int(s.get("page", 1) or 1),
                     "score": s.get("score"),
+                    "text": s.get("text", ""),
                 }
                 for s in cached_res.get("sources", [])
             ]
@@ -740,7 +743,7 @@ def stream_document_query(req: QueryRequest):
                 file_name = doc.metadata.get("source_file", "Document")
                 page_num = int(doc.metadata.get("page_number", 1) or 1)
                 score = getattr(doc, "relevance_score", None)
-                sources_payload.append({"file": file_name, "page": page_num, "score": score})
+                sources_payload.append({"file": file_name, "page": page_num, "score": score, "text": doc.page_content})
                 structured_sources.append(
                     {"file": file_name, "page": page_num, "score": score, "text": doc.page_content}
                 )

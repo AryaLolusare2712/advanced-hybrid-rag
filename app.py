@@ -491,17 +491,18 @@ with st.sidebar:
         )
 
     st.subheader("Document Source")
+    allowed_exts = sorted(SUPPORTED_UPLOAD_EXTENSIONS)
+    allowed_ext_labels = ", ".join(allowed_exts)
     uploaded_files = st.file_uploader(
-        "Upload documents (.pdf, .txt, .md, .csv, .tsv, .docx, .xlsx)",
-        type=["pdf", "txt", "md", "csv", "tsv", "docx", "xlsx"],
+        f"Upload documents ({allowed_ext_labels})",
+        type=[ext.lstrip(".") for ext in allowed_exts],
         accept_multiple_files=True,
         help="Upload one or multiple files. Collections are isolated per workspace via SHA-256 content hashes.",
     )
 
     data_dir = BASE_DIR / "data"
-    supported_exts = {".pdf", ".txt", ".md", ".csv", ".tsv", ".docx", ".xlsx"}
     available_library_files = (
-        sorted(f.name for f in data_dir.iterdir() if f.is_file() and f.suffix.lower() in supported_exts)
+        sorted(f.name for f in data_dir.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED_UPLOAD_EXTENSIONS)
         if data_dir.is_dir()
         else []
     )

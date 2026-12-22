@@ -1,6 +1,6 @@
 [project]
 name = "advanced-hybrid-rag"
-version = "1.2.0"
+version = "1.3.0"
 description = "Open-source production Hybrid RAG engine combining BM25, isolated ChromaDB, FlashRank reranking, and Groq/Ollama streaming with FastAPI and Streamlit."
 readme = "README.md"
 license = "MIT"
@@ -30,6 +30,7 @@ addopts = "-ra -q --ignore=venv --ignore=.venv"
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+extend-exclude = ["_tmp"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]

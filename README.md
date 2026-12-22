@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Good First Issues](https://img.shields.io/github/issues/ShashankS1011/advanced-hybrid-rag/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22)
 
-An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
+An open-source, production-grade retrieval-augmented generation (RAG) engine built for explainable, page-cited question answering over complex documents (`.pdf`, `.txt`, `.md`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.docx`, `.xlsx`).
 
 It combines **table-aware PyMuPDF ingestion**, **SHA-256 isolated hybrid retrieval (BM25 + ChromaDB)**, **query-adaptive dynamic weighting**, **FlashRank cross-encoder reranking**, **multi-layered security guardrails**, and **Groq / Ollama streaming** via both a **Streamlit Web UI** and a **FastAPI REST / SSE API**.
 
@@ -160,14 +160,14 @@ Instead of evaluating only on toy 1-page samples, `src/evaluate.py --suite publi
 - **BM25-Only** achieves strong Rank-1 precision on technical identifiers (`60.00%`), but misses semantic paraphrases and multi-concept questions (`5/20` misses).
 - **Adaptive Hybrid + FlashRank Fusion** (blending RRF rank priors with FlashRank cross-encoder scores, atomic table splitting, and compound identifier tokenization) achieves the highest overall **Evidence Recall@4 (`80.00%`)**, cuts misses in half vs. Dense-Only (`8/20 -> 4/20`, +20 pts recall), and lifts MRR@4 over Static Hybrid (`0.5292 -> 0.6250`) and Dense-Only (`0.5000 -> 0.6250`). Remaining misses occur on dense multi-column table figures and deeply nested normative headings.
 
-Reproduce this benchmark locally (downloads and caches public files into `.cache/benchmarks/`):
+Reproduce this benchmark locally (downloads and caches public files into `.cache/benchmarks/`, and optionally exports a Markdown summary table with `--markdown`):
 ```bash
-python -m src.evaluate --suite public --top-k 4 --output evaluation_report.json
+python -m src.evaluate --suite public --top-k 4 --output evaluation_report.json --markdown benchmark_table.md
 ```
 
 Compare retrieval strategies on any custom PDF:
 ```bash
-python -m src.evaluate --compare --pdf path/to/your_document.pdf --top-k 4 --output evaluation_report.json
+python -m src.evaluate --compare --pdf path/to/your_document.pdf --top-k 4 --output evaluation_report.json --markdown comparison.md
 ```
 
 ### Plot a saved comparison

@@ -489,3 +489,100 @@ def test_metrics_query_latency_percentiles_and_histogram(monkeypatch):
         "rag_api_query_duration_ms_count 10",
     ):
         assert expected_line in prom_text
+
+
+def test_delete_document_evicts_query_cache_entries():
+    RAGPipeline._shared_cache.clear()
+    _PIPELINE_REGISTRY.clear()
+
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_cache_evict"
+    mock_pipe.document_path = "data/a.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    _PIPELINE_REGISTRY["doc_cache_evict"] = mock_pipe
+
+    RAGPipeline._shared_cache.set("doc_cache_evict", "q1", {"answer": "stale", "sources": []})
+    RAGPipeline._shared_cache.set("other_doc", "q1", {"answer": "keep", "sources": []})
+
+    res = client.delete("/documents/doc_cache_evict")
+    assert res.status_code == 200
+    assert RAGPipeline._shared_cache.get("doc_cache_evict", "q1") is None
+    assert RAGPipeline._shared_cache.get("other_doc", "q1") == {"answer": "keep", "sources": []}
+
+
+def test_stream_includes_source_text_in_live_and_cached_events():
+    import json
+
+    _PIPELINE_REGISTRY.clear()
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "doc_stream_text"
+    mock_pipe.document_path = "data/financial_report.pdf"
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 2}
+    mock_pipe.last_retrieval_meta = {"dense_weight": 0.5, "sparse_weight": 0.5}
+
+    sample_doc = Document(
+        page_content="Operating margin expanded 210 bps.",
+        metadata={"page_number": 3, "source_file": "financial_report.pdf"},
+    )
+    mock_pipe.retrieve_chunks = MagicMock(return_value=[sample_doc])
+    mock_pipe.stream_answer = MagicMock(return_value=iter(["Margin expanded [Page 3]."]))
+    mock_pipe.get_cached_answer = MagicMock(
+        side_effect=[
+            None,
+            {
+                "answer": "Cached margin [Page 3].",
+                "sources": [
+                    {
+                        "file": "financial_report.pdf",
+                        "page": 3,
+                        "score": 0.88,
+                        "text": "Operating margin expanded 210 bps.",
+                    }
+                ],
+            },
+        ]
+    )
+    mock_pipe.store_cached_answer = MagicMock()
+    _PIPELINE_REGISTRY["doc_stream_text"] = mock_pipe
+
+    live_resp = client.post("/stream", json={"question": "Margin?", "doc_id": "doc_stream_text", "chat_history": []})
+    assert live_resp.status_code == 200
+    live_events = [
+        json.loads(line[6:])
+        for line in live_resp.text.splitlines()
+        if line.startswith("data: ") and "[DONE]" not in line
+    ]
+    live_meta = [ev for ev in live_events if "sources" in ev][0]
+    assert live_meta["sources"][0]["text"] == "Operating margin expanded 210 bps."
+
+    cached_resp = client.post("/stream", json={"question": "Margin?", "doc_id": "doc_stream_text", "chat_history": []})
+    assert cached_resp.status_code == 200
+    cached_events = [
+        json.loads(line[6:])
+        for line in cached_resp.text.splitlines()
+        if line.startswith("data: ") and "[DONE]" not in line
+    ]
+    cached_meta = [ev for ev in cached_events if "sources" in ev][0]
+    assert cached_meta["sources"][0]["text"] == "Operating margin expanded 210 bps."
+
+
+def test_upload_accepts_jsonl_via_threadpool(tmp_path, monkeypatch):
+    import src.api as api_mod
+
+    _PIPELINE_REGISTRY.clear()
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(api_mod, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(api_mod, "_REGISTRY_FILE", str(data_dir / ".registry.json"))
+
+    mock_pipe = object.__new__(RAGPipeline)
+    mock_pipe.doc_id = "jsonl_doc_1"
+    mock_pipe.document_path = str(data_dir / "events.jsonl")
+    mock_pipe.metrics = {"document_pages": 1, "chunks_created": 1}
+    monkeypatch.setattr(api_mod, "RAGPipeline", MagicMock(return_value=mock_pipe))
+
+    resp = client.post(
+        "/upload",
+        files={"file": ("events.jsonl", b'{"event": "deploy", "status": "ok"}\n', "application/jsonl")},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["doc_id"] == "jsonl_doc_1"
