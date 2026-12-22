@@ -30,6 +30,8 @@ def find_page_tag_spans(text: str) -> list[tuple[int, int, int]]:
         if close_idx == -1:
             continue
         suffix = text[match.end() : close_idx]
+        if "[" in suffix or "\n" in suffix:
+            continue
         if suffix == "" or suffix.lstrip().startswith("-"):
             spans.append((match.start(), close_idx + 1, int(match.group(1))))
             pos = close_idx + 1
