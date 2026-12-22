@@ -138,7 +138,7 @@ def decompose_query(query: str) -> list[str]:
     # Split compound interrogative clauses joined by ", and what/how/why/..."
     conj_parts = [
         p.strip()
-        for p in re.split(r"(?:,\s*|\s+)and\s+(?=(?:what|how|why|when|where|who|which)\b)", clean, flags=re.IGNORECASE)
+        for p in re.split(r",?\s+and\s+(?=(?:what|how|why|when|where|who|which)\b)", clean, flags=re.IGNORECASE)
         if len(p.strip()) > 8
     ]
     if len(conj_parts) > 1:
