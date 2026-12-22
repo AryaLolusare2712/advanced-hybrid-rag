@@ -345,8 +345,18 @@ def test_decompose_query_splits_interrogative_and_preserves_entity_pairs():
     assert "Q4 net revenue" in parts[0]
     assert "operational risks" in parts[1]
 
+    comma_compound = "What was Q4 net revenue, and how did margins change?"
+    comma_parts = decompose_query(comma_compound)
+    assert comma_parts == ["What was Q4 net revenue", "how did margins change?"]
+
     entity_pair = "What was Q4 net revenue and EBITDA margin?"
     assert decompose_query(entity_pair) == [entity_pair]
+
+    boundary_word = "What was Q4 net revenue and whatever followed?"
+    assert decompose_query(boundary_word) == [boundary_word]
+
+    whitespace_dos = "What was Q4 net revenue" + (" " * 20000) + "and EBITDA?"
+    assert decompose_query(whitespace_dos) == [whitespace_dos]
 
 
 def test_retrieve_chunks_balances_compound_subqueries(monkeypatch):

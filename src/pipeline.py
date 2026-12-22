@@ -117,6 +117,42 @@ class QueryCache:
             }
 
 
+_INTERROGATIVE_STARTERS = frozenset({"what", "how", "why", "when", "where", "who", "which"})
+
+
+def _leading_word(token: str) -> str:
+    """Extracts the leading alphanumeric/underscore identifier prefix of a token."""
+    chars: list[str] = []
+    for ch in token.lower():
+        if ch.isalnum() or ch == "_":
+            chars.append(ch)
+        else:
+            break
+    return "".join(chars)
+
+
+def _split_interrogative_conjunctions(text: str) -> list[str]:
+    """Splits compound clauses at ', and <interrogative>' in O(n) time without regex backtracking."""
+    tokens = text.split()
+    clauses: list[str] = []
+    start = 0
+    for idx in range(1, len(tokens) - 1):
+        if tokens[idx].lower() == "and" and _leading_word(tokens[idx + 1]) in _INTERROGATIVE_STARTERS:
+            left_tokens = tokens[start:idx]
+            left_tokens[-1] = left_tokens[-1].rstrip(",")
+            clause = " ".join(left_tokens).strip()
+            if len(clause) > 8:
+                clauses.append(clause)
+            start = idx + 1
+
+    if start == 0:
+        return []
+    tail = " ".join(tokens[start:]).strip()
+    if len(tail) > 8:
+        clauses.append(tail)
+    return clauses
+
+
 def decompose_query(query: str) -> list[str]:
     """Decomposes compound questions with multiple inquiry clauses into distinct search sub-queries."""
     clean = (query or "").strip()
@@ -136,11 +172,7 @@ def decompose_query(query: str) -> list[str]:
             return parts
 
     # Split compound interrogative clauses joined by ", and what/how/why/..."
-    conj_parts = [
-        p.strip()
-        for p in re.split(r",?\s+and\s+(?=(?:what|how|why|when|where|who|which)\b)", clean, flags=re.IGNORECASE)
-        if len(p.strip()) > 8
-    ]
+    conj_parts = _split_interrogative_conjunctions(clean)
     if len(conj_parts) > 1:
         return conj_parts
 
