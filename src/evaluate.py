@@ -664,6 +664,51 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+BENCHMARK_SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "benchmark_schema.json"
+
+
+def validate_benchmark_dataset(payload: Any) -> list[dict[str, Any]]:
+    """Validates an evaluation Q&A dataset against src/schemas/benchmark_schema.json constraints."""
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Questions file must contain a non-empty JSON array of Q&A objects.")
+
+    allowed_keys = {"question", "ground_truth", "expected_terms", "expected_page"}
+    validated: list[dict[str, Any]] = []
+    for idx, item in enumerate(payload):
+        if not isinstance(item, dict):
+            raise ValueError(f"Question entry at index {idx} must be a JSON object.")
+        unknown_keys = sorted(set(item.keys()) - allowed_keys)
+        if unknown_keys:
+            raise ValueError(f"Question entry at index {idx} contains unexpected keys: {', '.join(unknown_keys)}")
+
+        question = item.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError(f"Question entry at index {idx} must have a non-empty 'question' string.")
+
+        ground_truth = item.get("ground_truth", "")
+        if not isinstance(ground_truth, str):
+            raise ValueError(f"Question entry at index {idx} has non-string 'ground_truth'.")
+
+        normalized: dict[str, Any] = {"question": question.strip(), "ground_truth": ground_truth.strip()}
+
+        if "expected_terms" in item:
+            terms = item["expected_terms"]
+            if not isinstance(terms, list) or not all(isinstance(t, str) and t.strip() for t in terms):
+                raise ValueError(
+                    f"Question entry at index {idx} has invalid 'expected_terms' (expected non-empty strings)."
+                )
+            normalized["expected_terms"] = [t.strip() for t in terms]
+
+        if "expected_page" in item:
+            page = item["expected_page"]
+            if type(page) is not int or page < 1:
+                raise ValueError(f"Question entry at index {idx} has invalid 'expected_page' (expected integer >= 1).")
+            normalized["expected_page"] = page
+
+        validated.append(normalized)
+    return validated
+
+
 def load_custom_questions(path: str | Path) -> list[dict[str, str]]:
     """Loads and validates a JSON list of {"question": ..., "ground_truth": ...} benchmark items."""
     target = Path(path)
@@ -674,21 +719,8 @@ def load_custom_questions(path: str | Path) -> list[dict[str, str]]:
     except ValueError as exc:
         raise ValueError(f"Invalid JSON in questions file '{target}': {exc}") from exc
 
-    if not isinstance(payload, list) or not payload:
-        raise ValueError("Questions file must contain a non-empty JSON array of Q&A objects.")
-
-    validated: list[dict[str, str]] = []
-    for idx, item in enumerate(payload):
-        if not isinstance(item, dict):
-            raise ValueError(f"Question entry at index {idx} must be a JSON object.")
-        question = item.get("question")
-        if not isinstance(question, str) or not question.strip():
-            raise ValueError(f"Question entry at index {idx} must have a non-empty 'question' string.")
-        ground_truth = item.get("ground_truth", "")
-        if not isinstance(ground_truth, str):
-            raise ValueError(f"Question entry at index {idx} has non-string 'ground_truth'.")
-        validated.append({"question": question.strip(), "ground_truth": ground_truth.strip()})
-    return validated
+    validated = validate_benchmark_dataset(payload)
+    return [{"question": entry["question"], "ground_truth": entry["ground_truth"]} for entry in validated]
 
 
 def main():
@@ -713,6 +745,11 @@ def main():
         "--questions",
         default=None,
         help='Path to a custom JSON array of {"question": ..., "ground_truth": ...} evaluation items',
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate the --questions dataset against benchmark_schema.json and exit",
     )
     parser.add_argument(
         "--markdown",
@@ -763,6 +800,9 @@ def main():
         return
 
     custom_questions = load_custom_questions(args.questions) if args.questions else SAMPLE_BENCHMARK
+    if args.validate_only:
+        print(f"Validated {len(custom_questions)} benchmark question(s) against schema.")
+        return
 
     from src.pipeline import RAGPipeline
 

@@ -137,3 +137,18 @@ def test_title_override_is_xml_escaped(tmp_path):
 def test_unknown_theme_is_rejected(tmp_path):
     source = _write_report(tmp_path)
     assert run_plot(source, tmp_path / "out.svg", "--theme", "neon").returncode != 0
+
+
+def test_html_interactive_export(tmp_path):
+    source = _write_report(tmp_path)
+    svg_out = tmp_path / "chart.svg"
+    html_out = tmp_path / "chart.html"
+    res = run_plot(source, svg_out, "--theme", "dark", "--title", "Custom HTML <Chart>", "--html", str(html_out))
+    assert res.returncode == 0, res.stderr
+    assert svg_out.is_file()
+    assert html_out.is_file()
+    rendered = html_out.read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in rendered
+    assert "Custom HTML &lt;Chart&gt;" in rendered
+    assert "<svg" in rendered
+    assert "Filter strategy" in rendered

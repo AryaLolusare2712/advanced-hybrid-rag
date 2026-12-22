@@ -1,6 +1,7 @@
 """Plot a saved public or PDF retrieval comparison using only the standard library."""
 
 import argparse
+import html as html_lib
 import json
 import math
 from pathlib import Path
@@ -143,6 +144,112 @@ def render(report: dict, *, theme: str = "light", title: str | None = None) -> s
     return ET.tostring(svg, encoding="unicode")
 
 
+def render_html(report: dict, *, theme: str = "light", title: str | None = None) -> str:
+    """Renders an interactive self-contained HTML benchmark dashboard embedding SVG and sortable metrics."""
+    rows, k, hit = read_metrics(report)
+    if theme not in THEMES:
+        raise ValueError(f"unknown theme: {theme}")
+    colors = THEMES[theme]
+    heading = (
+        title
+        if title is not None
+        else ("Public retrieval benchmark" if hit == "rank1_hit_rate" else "PDF retrieval comparison")
+    )
+    svg_markup = render(report, theme=theme, title=title)
+    safe_heading = html_lib.escape(heading)
+    hit_label = f"Rank-1 Hit@{k}" if hit == "rank1_hit_rate" else f"Page Hit@{k}"
+
+    table_rows = []
+    for row in rows:
+        strategy = html_lib.escape(str(row["strategy"]))
+        recall_val = float(row["evidence_recall"])
+        hit_val = float(row[hit])
+        mrr_val = float(row["mrr"])
+        lat_val = float(row["avg_latency_ms"])
+        table_rows.append(
+            "<tr>"
+            f"<td>{strategy}</td>"
+            f'<td data-val="{recall_val:.6f}">{recall_val:.2%}</td>'
+            f'<td data-val="{hit_val:.6f}">{hit_val:.2%}</td>'
+            f'<td data-val="{mrr_val:.6f}">{mrr_val:.4f}</td>'
+            f'<td data-val="{lat_val:.6f}">{lat_val:.2f} ms</td>'
+            "</tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{safe_heading}</title>
+<style>
+  body {{ margin: 0; padding: 24px; font-family: system-ui, -apple-system, sans-serif; background: {colors["surface"]}; color: {colors["ink"]}; }}
+  .wrap {{ max-width: 920px; margin: 0 auto; }}
+  .controls {{ display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }}
+  .controls input, .controls select {{ padding: 6px 10px; border-radius: 6px; border: 1px solid {colors["rule"]}; background: transparent; color: {colors["ink"]}; }}
+  .card {{ border: 1px solid {colors["rule"]}; border-radius: 10px; padding: 14px; margin-bottom: 18px; overflow-x: auto; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
+  th, td {{ padding: 8px 10px; border-bottom: 1px solid {colors["rule"]}; text-align: left; }}
+  th {{ cursor: pointer; user-select: none; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="controls">
+    <input id="filter" type="search" placeholder="Filter strategy..." aria-label="Filter strategy" />
+    <select id="sort" aria-label="Sort by metric">
+      <option value="1">Sort: Evidence Recall@{k}</option>
+      <option value="2">Sort: {html_lib.escape(hit_label)}</option>
+      <option value="3">Sort: MRR@{k}</option>
+      <option value="4">Sort: Latency (lowest)</option>
+    </select>
+  </div>
+  <div class="card">{svg_markup}</div>
+  <div class="card">
+    <table id="metrics">
+      <thead>
+        <tr>
+          <th>Strategy</th>
+          <th>Evidence Recall@{k}</th>
+          <th>{html_lib.escape(hit_label)}</th>
+          <th>MRR@{k}</th>
+          <th>Avg Latency</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(table_rows)}</tbody>
+    </table>
+  </div>
+</div>
+<script>
+(() => {{
+  const filter = document.getElementById("filter");
+  const sort = document.getElementById("sort");
+  const tbody = document.querySelector("#metrics tbody");
+  const apply = () => {{
+    const q = filter.value.trim().toLowerCase();
+    const col = Number(sort.value);
+    const asc = col === 4;
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    rows.sort((a, b) => {{
+      const va = Number(a.children[col].dataset.val || 0);
+      const vb = Number(b.children[col].dataset.val || 0);
+      return asc ? va - vb : vb - va;
+    }});
+    rows.forEach((tr) => {{
+      const visible = !q || tr.children[0].textContent.toLowerCase().includes(q);
+      tr.style.display = visible ? "" : "none";
+      tbody.appendChild(tr);
+    }});
+  }};
+  filter.addEventListener("input", apply);
+  sort.addEventListener("change", apply);
+}})();
+</script>
+</body>
+</html>
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -154,14 +261,24 @@ def main():
     parser.add_argument(
         "--output", type=Path, default=Path("comparison.svg"), help="SVG destination (default: comparison.svg)"
     )
+    parser.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="Optional interactive HTML dashboard destination",
+    )
     parser.add_argument("--theme", choices=sorted(THEMES), default="light", help="Colour theme (default: light)")
     parser.add_argument("--title", default=None, help="Override the chart title")
     args = parser.parse_args()
     try:
         if args.output.exists() and args.input.samefile(args.output):
             parser.error("choose a different output path from the input report")
+        if args.html is not None and args.html.exists() and args.input.samefile(args.html):
+            parser.error("choose a different HTML output path from the input report")
         report = json.loads(args.input.read_text(encoding="utf-8"))
         args.output.write_text(render(report, theme=args.theme, title=args.title), encoding="utf-8")
+        if args.html is not None:
+            args.html.write_text(render_html(report, theme=args.theme, title=args.title), encoding="utf-8")
     except (OSError, ValueError, OverflowError) as exc:
         parser.error(str(exc))
 

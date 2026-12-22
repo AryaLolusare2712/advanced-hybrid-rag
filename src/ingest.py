@@ -15,6 +15,7 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from src.config import settings
+from src.exceptions import IngestionError
 from src.utils import time_execution
 
 logger = logging.getLogger(__name__)
@@ -261,15 +262,15 @@ class DocumentIngestor:
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {path}")
         if path.suffix.lower() != ".pdf":
-            raise ValueError(f"Only PDF files are supported: {path}")
+            raise IngestionError(f"Only PDF files are supported: {path}")
         if path.stat().st_size == 0:
-            raise ValueError(f"PDF file is empty: {path.name}")
+            raise IngestionError(f"PDF file is empty: {path.name}")
 
         doc_hash = compute_file_hash(resolved_path)
         pdf = fitz.open(resolved_path)
         if pdf.is_encrypted:
             pdf.close()
-            raise ValueError(f"Password-protected PDF files are not supported: {path.name}")
+            raise IngestionError(f"Password-protected PDF files are not supported: {path.name}")
         documents: list[Document] = []
         try:
             page_count = pdf.page_count
@@ -408,7 +409,7 @@ class DocumentIngestor:
         try:
             payload = json.loads(content)
         except json.JSONDecodeError as exc:
-            raise ValueError(
+            raise IngestionError(
                 f"Invalid JSON in {path.name}: {exc.msg} (line {exc.lineno}, column {exc.colno})."
             ) from exc
 
@@ -435,7 +436,7 @@ class DocumentIngestor:
                 try:
                     yield json.loads(stripped)
                 except json.JSONDecodeError as exc:
-                    raise ValueError(
+                    raise IngestionError(
                         f"Invalid JSON on line {line_number} of {path.name}: {exc.msg} (column {exc.colno})."
                     ) from exc
 
@@ -639,7 +640,7 @@ class DocumentIngestor:
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {path}")
         if path.stat().st_size > MAX_HTML_INPUT_BYTES:
-            raise ValueError(f"HTML file '{path.name}' exceeds safe size limit ({MAX_HTML_INPUT_BYTES} bytes).")
+            raise IngestionError(f"HTML file '{path.name}' exceeds safe size limit ({MAX_HTML_INPUT_BYTES} bytes).")
 
         doc_hash = compute_file_hash(resolved_path)
         try:
@@ -651,8 +652,11 @@ class DocumentIngestor:
             return []
 
         extractor = _SafeHTMLTextExtractor()
-        extractor.feed(raw_html)
-        extractor.close()
+        try:
+            extractor.feed(raw_html)
+            extractor.close()
+        except ValueError as exc:
+            raise IngestionError(str(exc)) from exc
         text = extractor.get_text()
         if not text:
             return []
@@ -674,27 +678,32 @@ class DocumentIngestor:
         """Loads a document of any supported format (.pdf, .txt, .md, .html, .htm, .json, .jsonl, .csv, .tsv, .docx, .xlsx)."""
         path = Path(file_path)
         ext = path.suffix.lower()
-        if ext == ".pdf":
-            return self.load_pdf(file_path)
-        elif ext in (".txt", ".md"):
-            return self.load_text(file_path)
-        elif ext in (".html", ".htm"):
-            return self.load_html(file_path)
-        elif ext == ".json":
-            return self.load_json(file_path)
-        elif ext == ".jsonl":
-            return self.load_jsonl(file_path)
-        elif ext in (".csv", ".tsv"):
-            return self.load_csv(file_path)
-        elif ext == ".docx":
-            return self.load_docx(file_path)
-        elif ext == ".xlsx":
-            return self.load_xlsx(file_path)
-        else:
-            raise ValueError(
-                f"Unsupported file format: {ext}. "
-                "Supported formats: .pdf, .txt, .md, .html, .htm, .json, .jsonl, .csv, .tsv, .docx, .xlsx"
-            )
+        try:
+            if ext == ".pdf":
+                return self.load_pdf(file_path)
+            elif ext in (".txt", ".md"):
+                return self.load_text(file_path)
+            elif ext in (".html", ".htm"):
+                return self.load_html(file_path)
+            elif ext == ".json":
+                return self.load_json(file_path)
+            elif ext == ".jsonl":
+                return self.load_jsonl(file_path)
+            elif ext in (".csv", ".tsv"):
+                return self.load_csv(file_path)
+            elif ext == ".docx":
+                return self.load_docx(file_path)
+            elif ext == ".xlsx":
+                return self.load_xlsx(file_path)
+            else:
+                raise IngestionError(
+                    f"Unsupported file format: {ext}. "
+                    "Supported formats: .pdf, .txt, .md, .html, .htm, .json, .jsonl, .csv, .tsv, .docx, .xlsx"
+                )
+        except (IngestionError, FileNotFoundError):
+            raise
+        except Exception as exc:
+            raise IngestionError(f"Failed to parse document '{path.name}': {exc}") from exc
 
     def load_documents(self, file_paths: list[str | os.PathLike[str]]) -> list[Document]:
         """Loads multiple documents across diverse formats into a unified document collection.

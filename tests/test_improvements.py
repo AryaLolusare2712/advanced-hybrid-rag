@@ -650,3 +650,17 @@ def test_load_html_strips_scripts_styles_and_guards_nesting(tmp_path):
     deep_html.write_text("<div>" * 300 + "text" + "</div>" * 300, encoding="utf-8")
     with pytest.raises(ValueError, match="nesting depth"):
         DocumentIngestor().load_document(str(deep_html))
+
+
+def test_ingestion_error_raised_on_invalid_inputs(tmp_path):
+    from src.exceptions import IngestionError
+
+    bad_ext = tmp_path / "archive.bin"
+    bad_ext.write_bytes(b"\x00\x01\x02")
+    with pytest.raises(IngestionError, match="Unsupported file format"):
+        DocumentIngestor().load_document(str(bad_ext))
+
+    bad_docx = tmp_path / "corrupt.docx"
+    bad_docx.write_bytes(b"not a zip")
+    with pytest.raises(IngestionError, match="Failed to parse document"):
+        DocumentIngestor().load_document(str(bad_docx))

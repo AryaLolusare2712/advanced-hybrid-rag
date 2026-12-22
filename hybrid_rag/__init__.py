@@ -5,16 +5,20 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "1.4.2"
+__version__ = "1.4.3"
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "RAGPipeline": ("src.pipeline", "RAGPipeline"),
+    "HybridRAGClient": ("hybrid_rag.client", "HybridRAGClient"),
+    "AsyncHybridRAGClient": ("hybrid_rag.client", "AsyncHybridRAGClient"),
     "QueryCache": ("src.pipeline", "QueryCache"),
     "verify_answer_citations": ("src.pipeline", "verify_answer_citations"),
     "decompose_query": ("src.pipeline", "decompose_query"),
     "DocumentIngestor": ("src.ingest", "DocumentIngestor"),
+    "IngestionError": ("src.exceptions", "IngestionError"),
     "HybridRetrieverBuilder": ("src.retriever", "HybridRetrieverBuilder"),
     "HybridFlashrankRetriever": ("src.retriever", "HybridFlashrankRetriever"),
+    "HybridRetrieverAdapter": ("src.retriever", "HybridRetrieverAdapter"),
     "Settings": ("src.config", "Settings"),
     "settings": ("src.config", "settings"),
     "EvaluationReport": ("src.evaluate", "EvaluationReport"),

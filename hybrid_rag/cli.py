@@ -73,6 +73,16 @@ def _cmd_ui(args: argparse.Namespace) -> int:
         f"--server.port={args.port}",
         f"--server.address={args.address}",
     ]
+    if not (Path.cwd() / ".streamlit" / "config.toml").is_file() and not getattr(args, "no_theme_defaults", False):
+        cmd.extend(
+            [
+                "--theme.base=dark",
+                "--theme.primaryColor=#6366F1",
+                "--theme.backgroundColor=#0B1120",
+                "--theme.secondaryBackgroundColor=#111827",
+                "--theme.textColor=#F1F5F9",
+            ]
+        )
     return subprocess.call(cmd)
 
 
@@ -249,6 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_p.add_argument("--address", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     ui_p.add_argument("--port", type=int, default=8501, help="Bind port (default: 8501)")
     ui_p.add_argument("--app", default=None, help="Optional path to app.py")
+    ui_p.add_argument("--no-theme-defaults", action="store_true", help="Skip default dark palette flags")
     ui_p.set_defaults(handler=_cmd_ui)
 
     query_p = sub.add_parser("query", help="Run a one-shot RAG query against local document(s)")

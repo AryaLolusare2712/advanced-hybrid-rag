@@ -13,12 +13,12 @@ client = TestClient(app)
 
 
 def test_public_hybrid_rag_namespace_and_cli_version(capsys, tmp_path, monkeypatch):
-    assert hybrid_rag.__version__ == "1.4.2"
+    assert hybrid_rag.__version__ == "1.4.3"
     assert hybrid_rag.RAGPipeline is RAGPipeline
     exit_code = cli.main(["version"])
     assert exit_code == 0
     captured = capsys.readouterr()
-    assert "1.4.2" in captured.out
+    assert "1.4.3" in captured.out
 
     # Verify CLI UI entrypoint resolves bundled hybrid_rag/streamlit_app.py outside a repo checkout
     monkeypatch.chdir(tmp_path)
@@ -316,3 +316,63 @@ def test_cli_health_and_ingest_commands(capsys, tmp_path, monkeypatch):
         assert cli.main(["ingest", str(note), "--json"]) == 0
         ingest_out = capsys.readouterr().out
         assert "ingest_cli_1" in ingest_out
+
+
+def test_cli_ui_passes_dark_theme_defaults_outside_clone(tmp_path, monkeypatch):
+    captured_cmds = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("hybrid_rag.cli.subprocess.call", lambda cmd: captured_cmds.append(cmd) or 0)
+    assert cli.main(["ui", "--port", "8510"]) == 0
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--theme.base=dark" in cmd
+    assert "--theme.backgroundColor=#0B1120" in cmd
+    assert "--theme.primaryColor=#6366F1" in cmd
+
+    captured_cmds.clear()
+    assert cli.main(["ui", "--no-theme-defaults"]) == 0
+    assert "--theme.base=dark" not in captured_cmds[0]
+
+
+def test_hybrid_rag_http_client_sync_and_async():
+    import asyncio
+
+    import httpx
+
+    from hybrid_rag import AsyncHybridRAGClient, HybridRAGClient
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/query":
+            assert request.headers.get("Authorization") == "Bearer secret_tok"
+            return httpx.Response(200, json={"question": "Rev?", "answer": "$12.5M [Page 1].", "doc_id": "d1"})
+        if request.url.path == "/stream":
+            sse_body = 'data: {"token": "Hello "}\n\ndata: {"token": "world"}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, content=sse_body.encode("utf-8"), headers={"content-type": "text/event-stream"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    with HybridRAGClient(
+        base_url="http://testserver",
+        api_token="secret_tok",
+        client=httpx.Client(transport=transport),
+    ) as sdk:
+        assert sdk.health()["status"] == "ok"
+        q_res = sdk.query("Rev?", doc_id="d1")
+        assert q_res["answer"] == "$12.5M [Page 1]."
+        events = list(sdk.stream("Hi?", doc_id="d1"))
+        assert "".join(e["token"] for e in events) == "Hello world"
+
+    async def _run_async():
+        async with AsyncHybridRAGClient(
+            base_url="http://testserver",
+            api_token="secret_tok",
+            client=httpx.AsyncClient(transport=transport),
+        ) as ac:
+            res = await ac.query("Rev?", doc_id="d1")
+            assert res["doc_id"] == "d1"
+            chunks = [ev["token"] async for ev in ac.stream("Hi?", doc_id="d1")]
+            assert "".join(chunks) == "Hello world"
+
+    asyncio.run(_run_async())

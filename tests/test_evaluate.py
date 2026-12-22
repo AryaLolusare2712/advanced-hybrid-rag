@@ -12,6 +12,7 @@ from src.evaluate import (
     evaluate_rag_pipeline,
     format_markdown_table,
     load_custom_questions,
+    validate_benchmark_dataset,
     write_markdown_table,
 )
 from src.evaluate import main as eval_main
@@ -308,3 +309,28 @@ def test_load_custom_questions_and_cli_flag(tmp_path, monkeypatch):
     bad_file.write_text(json.dumps([{"ground_truth": "missing question"}]), encoding="utf-8")
     with pytest.raises(ValueError, match="non-empty 'question'"):
         load_custom_questions(bad_file)
+
+
+def test_validate_benchmark_schema_and_validate_only_cli(tmp_path, monkeypatch, capsys):
+    valid = [
+        {
+            "question": "What was revenue?",
+            "ground_truth": "$12.5M",
+            "expected_terms": ["$12.5"],
+            "expected_page": 1,
+        }
+    ]
+    checked = validate_benchmark_dataset(valid)
+    assert checked[0]["expected_page"] == 1
+
+    with pytest.raises(ValueError, match="unexpected keys"):
+        validate_benchmark_dataset([{"question": "Q?", "extra_bad_field": 1}])
+
+    with pytest.raises(ValueError, match="expected_page"):
+        validate_benchmark_dataset([{"question": "Q?", "expected_page": 0}])
+
+    q_file = tmp_path / "valid_suite.json"
+    q_file.write_text(json.dumps(valid), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["src.evaluate", "--questions", str(q_file), "--validate-only"])
+    eval_main()
+    assert "Validated 1 benchmark question(s)" in capsys.readouterr().out

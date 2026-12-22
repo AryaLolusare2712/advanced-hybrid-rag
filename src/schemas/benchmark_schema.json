@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ShashankS1011/advanced-hybrid-rag/blob/main/src/schemas/benchmark_schema.json",
+  "title": "Hybrid RAG Evaluation Dataset Schema",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "required": ["question"],
+    "additionalProperties": false,
+    "properties": {
+      "question": {
+        "type": "string",
+        "minLength": 1
+      },
+      "ground_truth": {
+        "type": "string"
+      },
+      "expected_terms": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "expected_page": {
+        "type": "integer",
+        "minimum": 1
+      }
+    }
+  }
+}
