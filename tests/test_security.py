@@ -193,3 +193,21 @@ def test_sanitize_upload_filename_strips_double_dot_traversal_and_rejects_bare_d
     assert sanitize_upload_filename("../../nested/../report.pdf", SUPPORTED_UPLOAD_EXTENSIONS) == "report.pdf"
     with pytest.raises(ValueError):
         sanitize_upload_filename("..pdf", SUPPORTED_UPLOAD_EXTENSIONS)
+
+
+def test_strip_page_citations_handles_pathological_whitespace_linearly():
+    import time
+
+    from src.pipeline import verify_answer_citations
+    from src.utils import strip_page_citations
+
+    adversarial = "[Page 9-" + (" " * 50000)
+    t0 = time.perf_counter()
+    assert strip_page_citations(adversarial) == adversarial
+    res = verify_answer_citations(
+        adversarial + " Revenue was $12.5M [Page 1 - report.pdf].",
+        [{"file": "report.pdf", "page": 1, "text": "Revenue was $12.5M."}],
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.25
+    assert res["evidence_spans"][0]["claim"].endswith("Revenue was $12.5M.")

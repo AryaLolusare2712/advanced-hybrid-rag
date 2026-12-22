@@ -26,6 +26,7 @@ from src.config import settings
 from src.llm_providers import OpenAICompatibleChatModel, build_chat_model
 from src.prompts import CONDENSE_QUESTION_PROMPT, QA_SYSTEM_PROMPT
 from src.security import sanitize_retrieved_context
+from src.utils import strip_page_citations
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +278,7 @@ def verify_answer_citations(answer: str, sources: Sequence[Any]) -> dict[str, An
         sent_pages = [int(p) for p in re.findall(r"\[Page\s+(\d+)", sent, re.IGNORECASE)]
         if not sent_pages:
             continue
-        clean_claim = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", sent, flags=re.IGNORECASE).strip()
+        clean_claim = strip_page_citations(sent).strip()
         for pg in sent_pages:
             page_entries = sources_by_page.get(pg, [])
             if not page_entries:

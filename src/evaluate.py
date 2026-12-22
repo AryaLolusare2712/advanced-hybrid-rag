@@ -14,6 +14,7 @@ from src.eval_suites import (
     SAMPLE_BENCHMARK,
     ensure_public_corpus,
 )
+from src.utils import find_page_tag_spans, strip_page_citations
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ _FAITHFULNESS_STOPWORDS = frozenset(
 
 def compute_faithfulness_score(answer: str, retrieved_contexts: list[str]) -> dict[str, Any]:
     """Scores sentence-level groundedness and detects unsupported numeric/factual claims."""
-    clean_answer = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", answer or "", flags=re.IGNORECASE).strip()
+    clean_answer = strip_page_citations(answer or "").strip()
     if not clean_answer:
         return {
             "faithfulness_score": 0.0,
@@ -210,22 +211,17 @@ def compute_faithfulness_score(answer: str, retrieved_contexts: list[str]) -> di
     }
 
 
-_PAGE_BLOCK_RE = re.compile(r"\[Page\s+(\d+)(?:\s*-\s*[^\]]+)?\]", re.IGNORECASE)
-
-
 def _extract_page_blocks(retrieved_contexts: list[str]) -> dict[int, str]:
     """Maps 1-based page numbers to their concatenated retrieved context text blocks."""
     page_texts: dict[int, list[str]] = {}
     for raw_ctx in retrieved_contexts or []:
         text = str(raw_ctx or "")
-        matches = list(_PAGE_BLOCK_RE.finditer(text))
-        if not matches:
+        spans = find_page_tag_spans(text)
+        if not spans:
             continue
-        for idx, match in enumerate(matches):
-            page_num = int(match.group(1))
-            start = match.end()
-            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-            segment = text[start:end].strip()
+        for idx, (_start, end_pos, page_num) in enumerate(spans):
+            next_start = spans[idx + 1][0] if idx + 1 < len(spans) else len(text)
+            segment = text[end_pos:next_start].strip()
             page_texts.setdefault(page_num, []).append(segment)
     return {pg: "\n".join(parts) for pg, parts in page_texts.items()}
 
@@ -247,7 +243,7 @@ def compute_citation_precision(predicted_answer: str, retrieved_contexts: list[s
         cited = [int(p) for p in re.findall(r"\[Page\s+(\d+)\]", sent, re.IGNORECASE)]
         if not cited:
             continue
-        clean_sent = re.sub(r"\[Page\s+\d+(?:\s*-\s*[^\]]+)?\]", "", sent, flags=re.IGNORECASE).strip()
+        clean_sent = strip_page_citations(sent).strip()
         sent_numbers = set(re.findall(r"\d+(?:\.\d+)?", clean_sent))
         sent_tokens = [
             tok
