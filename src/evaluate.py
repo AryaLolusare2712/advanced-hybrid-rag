@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import math
 import re
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -536,6 +537,17 @@ def compare_retrieval_strategies(pdf_path: str, top_k: int = 4) -> dict[str, Any
     return summary
 
 
+def _json_safe(value: Any) -> Any:
+    """Represent unavailable numeric results as JSON null without changing the report."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate RAG Pipeline on sample benchmarks")
     parser.add_argument("--pdf", default="data/financial_report.pdf", help="Path to evaluation PDF")
@@ -564,7 +576,7 @@ def main():
                 f"Misses: {row['missed_queries']}/{comp['total_queries']} | Avg Latency: {row['avg_latency_ms']:.2f} ms"
             )
         with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(comp, f, indent=2)
+            json.dump(_json_safe(comp), f, indent=2, allow_nan=False)
         print(f"\nPublic benchmark report written to: {args.output}")
         return
 
@@ -581,7 +593,7 @@ def main():
                 f"Avg Latency: {row['avg_latency_ms']:.2f} ms"
             )
         with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(comp, f, indent=2)
+            json.dump(_json_safe(comp), f, indent=2, allow_nan=False)
         print(f"\nComparison report written to: {args.output}")
         return
 
@@ -601,7 +613,7 @@ def main():
     print(f"Detailed Metrics:         {report.metrics}")
 
     with open(args.output, "w", encoding="utf-8") as f:
-        json.dump(asdict(report), f, indent=2)
+        json.dump(_json_safe(asdict(report)), f, indent=2, allow_nan=False)
     print(f"\nReport written to: {args.output}")
 
 

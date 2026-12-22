@@ -84,3 +84,24 @@ def test_compute_citation_and_overlap_edge_cases():
     assert compute_citation_score("No page reference here", ["[Page 1 - doc.pdf]"]) == 0.0
     assert compute_token_overlap("", "") == 1.0
     assert compute_token_overlap("", "non empty") == 0.0
+
+
+def test_cli_writes_nonfinite_metrics_as_null(tmp_path, monkeypatch):
+    output = tmp_path / "evaluation_report.json"
+    report = EvaluationReport(
+        total_samples=1,
+        citation_accuracy=0.5,
+        context_coverage=1.0,
+        lexical_similarity=0.0,
+        metrics={"missing": float("nan"), "valid": 0.75},
+        details=[{"scores": [float("inf"), float("-inf"), 0.0], "answer": "NaN"}],
+    )
+    monkeypatch.setattr("src.pipeline.RAGPipeline", lambda pdf: object())
+    monkeypatch.setattr("src.evaluate.evaluate_rag_pipeline", lambda *args, **kwargs: report)
+    monkeypatch.setattr("sys.argv", ["src.evaluate", "--output", str(output)])
+
+    eval_main()
+
+    parsed = json.loads(output.read_text(encoding="utf-8"))
+    assert parsed["metrics"] == {"missing": None, "valid": 0.75}
+    assert parsed["details"] == [{"scores": [None, None, 0.0], "answer": "NaN"}]
