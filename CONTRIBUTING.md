@@ -2,6 +2,8 @@
 
 Thank you for considering contributing to this open-source project. Contributions of bug fixes, feature enhancements, retrieval benchmarks, documentation improvements, and test coverage are all welcome.
 
+New to the codebase? Read the [Start Here: Architecture Map & Contributor Roadmap](https://github.com/ShashankS1011/advanced-hybrid-rag/discussions/70) discussion thread and browse open [Good First Issues](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee+-linked%3Apr).
+
 ---
 
 ## Development Setup
@@ -50,8 +52,8 @@ python -m pytest -v
 
 ## Issue & Pull Request Workflow
 
-1. Check existing open issues or open a new issue describing the bug or proposed enhancement.
-2. Create a focused feature or fix branch from `main`.
+1. Check open [Good First Issues](https://github.com/ShashankS1011/advanced-hybrid-rag/issues?q=is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee+-linked%3Apr) or review the [Architecture Map & Contributor Roadmap](https://github.com/ShashankS1011/advanced-hybrid-rag/discussions/70) before opening a new issue.
+2. Comment on the issue you plan to work on and create a focused feature or fix branch from `main`.
 3. Reference the tracking issue in your pull request description (e.g., `Fixes #<issue-number>`) and complete the pull request checklist.
 4. Ensure all GitHub Actions checks (CI tests, Ruff lint/format, CodeQL, Docker build) pass before requesting review.
 
