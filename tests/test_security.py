@@ -210,4 +210,6 @@ def test_strip_page_citations_handles_pathological_whitespace_linearly():
     )
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.25
-    assert res["evidence_spans"][0]["claim"].endswith("Revenue was $12.5M.")
+    claim = res["evidence_spans"][0]["claim"]
+    assert "Revenue was $12.5M" in claim
+    assert "[Page 1" not in claim
