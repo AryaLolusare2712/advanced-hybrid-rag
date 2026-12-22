@@ -1,0 +1,37 @@
+name: Contributor Welcome & PR Labeler
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  welcome:
+    name: Welcome First-Time Contributors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post welcome comment
+        uses: actions/first-interaction@v3
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          issue_message: |
+            Thanks for opening your first issue in Advanced Production Hybrid RAG Engine. If you would like to take a pass at implementing a fix or exploring the codebase, start with our Architecture Map & Contributor Roadmap in Discussions (`discussions/70`) and `CONTRIBUTING.md`.
+          pr_message: |
+            Thanks for opening your first pull request in Advanced Production Hybrid RAG Engine. Before final review, please ensure `ruff check .`, `ruff format --check .`, and `python -m pytest -v` pass cleanly (see `CONTRIBUTING.md`).
+
+  labeler:
+    name: Label Pull Requests by Changed Files
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apply path labels
+        uses: actions/labeler@v7
+        with:
+          configuration-path: .github/labeler.yml
+          sync-labels: false

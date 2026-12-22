@@ -1,0 +1,6 @@
+# Localhost, example placeholders, and shields.io dynamic badges
+^http://localhost
+^http://127\.0\.0\.1
+^https://github\.com/<your-username>
+^https://img\.shields\.io/
+^https://.*\.streamlit\.app/

@@ -1,0 +1,107 @@
+name: FastAPI Smoke Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/api.py"
+      - "src/config.py"
+      - "src/pipeline.py"
+      - "src/security.py"
+      - "requirements.txt"
+      - ".github/workflows/api-smoke.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/api.py"
+      - "src/config.py"
+      - "src/pipeline.py"
+      - "src/security.py"
+      - "requirements.txt"
+      - ".github/workflows/api-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Uvicorn Live Endpoint Smoke Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Cache Python virtualenv
+        id: cache-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: ${{ runner.os }}-py3.11-venv-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --no-cache-dir -r requirements.txt
+
+      - name: Boot Uvicorn and verify endpoints
+        env:
+          GROQ_API_KEY: smoke-test-dummy-key
+        run: |
+          .venv/bin/python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+          import urllib.request
+
+          proc = subprocess.Popen(
+              [sys.executable, "-m", "uvicorn", "src.api:app", "--host", "127.0.0.1", "--port", "8000"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+          )
+          try:
+              ready = False
+              for _ in range(30):
+                  if proc.poll() is not None:
+                      raise RuntimeError("uvicorn exited early")
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2) as resp:
+                          if resp.status == 200:
+                              health = json.loads(resp.read().decode("utf-8"))
+                              assert health.get("status") == "ok", health
+                              ready = True
+                              break
+                  except Exception:
+                      time.sleep(0.5)
+              assert ready, "FastAPI server did not become healthy in time"
+
+              with urllib.request.urlopen("http://127.0.0.1:8000/openapi.json", timeout=5) as resp:
+                  assert resp.status == 200
+                  schema = json.loads(resp.read().decode("utf-8"))
+                  assert "/query" in schema.get("paths", {})
+                  assert "/stream" in schema.get("paths", {})
+
+              with urllib.request.urlopen("http://127.0.0.1:8000/metrics", timeout=5) as resp:
+                  assert resp.status == 200
+                  metrics = json.loads(resp.read().decode("utf-8"))
+                  assert "uptime_seconds" in metrics
+
+              with urllib.request.urlopen("http://127.0.0.1:8000/metrics?format=prometheus", timeout=5) as resp:
+                  assert resp.status == 200
+                  prom = resp.read().decode("utf-8")
+                  assert "# TYPE rag_queries_total counter" in prom
+
+              print("All FastAPI live smoke checks passed.")
+          finally:
+              proc.terminate()
+              proc.wait(timeout=10)
+          PY

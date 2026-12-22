@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Ruff Linter & Formatter Check
@@ -14,7 +17,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Run Ruff
+      - name: Run Ruff linter
         uses: astral-sh/ruff-action@v3
         with:
           args: "check ."
+
+      - name: Run Ruff formatter check
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "format --check ."

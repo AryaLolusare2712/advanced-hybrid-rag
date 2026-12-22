@@ -1,0 +1,89 @@
+name: Retrieval Regression Benchmark
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/ingest.py"
+      - "src/retriever.py"
+      - "src/evaluate.py"
+      - "scripts/plot_benchmarks.py"
+      - "data/**"
+      - ".github/workflows/retrieval-regression.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/ingest.py"
+      - "src/retriever.py"
+      - "src/evaluate.py"
+      - "scripts/plot_benchmarks.py"
+      - "data/**"
+      - ".github/workflows/retrieval-regression.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  retrieval-compare:
+    name: Compare Strategies & Plot SVG
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Cache Python virtualenv
+        id: cache-venv
+        uses: actions/cache@v6
+        with:
+          path: .venv
+          key: ${{ runner.os }}-py3.11-venv-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --no-cache-dir -r requirements.txt
+
+      - name: Run deterministic retrieval comparison
+        run: |
+          .venv/bin/python -m src.evaluate --compare --pdf data/financial_report.pdf --top-k 4 --output comparison.json
+          .venv/bin/python scripts/plot_benchmarks.py --input comparison.json --output comparison.svg
+
+      - name: Write benchmark summary
+        run: |
+          .venv/bin/python - <<'PY'
+          import json
+          import os
+          report = json.loads(open("comparison.json", encoding="utf-8").read())
+          lines = [
+              "### Retrieval Comparison (`data/financial_report.pdf`, top_k=4)",
+              "",
+              "| Strategy | Evidence Recall@4 | Page Hit@4 | MRR@4 | Missed | Avg Latency |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          for row in report.get("results", []):
+              lines.append(
+                  f"| {row['strategy']} | {row['evidence_recall']*100:.2f}% | "
+                  f"{row['page_hit_rate']*100:.2f}% | {row['mrr']:.4f} | "
+                  f"{row['missed_count']}/{row['num_queries']} | {row['avg_latency_ms']:.2f} ms |"
+              )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload comparison artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: retrieval-comparison
+          path: |
+            comparison.json
+            comparison.svg
+          retention-days: 14

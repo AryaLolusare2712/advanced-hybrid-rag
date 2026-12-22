@@ -1,0 +1,56 @@
+name: Tagged Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Run Ruff checks
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "check ."
+
+      - name: Run Ruff format check
+        uses: astral-sh/ruff-action@v3
+        with:
+          args: "format --check ."
+
+      - name: Install dependencies and run tests
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install --no-cache-dir -r requirements.txt
+          .venv/bin/python -m pytest -q
+
+      - name: Generate release benchmark artifacts
+        run: |
+          mkdir -p release-assets
+          .venv/bin/python -m src.evaluate --compare --pdf data/financial_report.pdf --top-k 4 --output release-assets/comparison.json
+          .venv/bin/python scripts/plot_benchmarks.py --input release-assets/comparison.json --output release-assets/comparison.svg
+          (cd release-assets && sha256sum comparison.json comparison.svg > sha256sums.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/comparison.json
+            release-assets/comparison.svg
+            release-assets/sha256sums.txt

@@ -1,0 +1,36 @@
+python:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.py"
+
+testing:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "tests/**"
+          - "src/evaluate.py"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/security.py"
+          - "tests/test_security.py"
+          - "SECURITY.md"
+          - ".github/workflows/codeql.yml"
+          - ".github/workflows/security-audit.yml"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "*.md"
+          - "docs/**"
+
+github_actions:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "requirements*.txt"
+          - "pyproject.toml"
