@@ -60,6 +60,17 @@ class HybridRAGClient(_BaseClient):
         resp.raise_for_status()
         return resp.json()
 
+    def get_page_preview(self, doc_id: str, page_number: int, *, file: str | None = None, dpi: int = 150) -> bytes:
+        """Fetch a rendered PDF page as PNG bytes."""
+        params: dict[str, int | str] = {"dpi": dpi}
+        if file is not None:
+            params["file"] = file
+        resp = self._client.get(
+            self._url(f"/documents/{doc_id}/pages/{page_number}.png"), params=params, headers=self._headers()
+        )
+        resp.raise_for_status()
+        return resp.content
+
     def upload(self, file_path: str | Path) -> dict[str, Any]:
         target = Path(file_path)
         with target.open("rb") as handle:
@@ -186,6 +197,19 @@ class AsyncHybridRAGClient(_BaseClient):
         resp = await self._client.get(self._url("/health"), headers=self._headers())
         resp.raise_for_status()
         return resp.json()
+
+    async def get_page_preview(
+        self, doc_id: str, page_number: int, *, file: str | None = None, dpi: int = 150
+    ) -> bytes:
+        """Fetch a rendered PDF page as PNG bytes."""
+        params: dict[str, int | str] = {"dpi": dpi}
+        if file is not None:
+            params["file"] = file
+        resp = await self._client.get(
+            self._url(f"/documents/{doc_id}/pages/{page_number}.png"), params=params, headers=self._headers()
+        )
+        resp.raise_for_status()
+        return resp.content
 
     async def query(
         self,
