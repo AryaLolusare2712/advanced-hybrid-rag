@@ -38,9 +38,14 @@ def test_settings_validate_ranges():
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("CHUNK_OVERLAP", 1000), ("TEMPERATURE", -0.01), ("TEMPERATURE", 2.01),
-     ("API_RATE_LIMIT_RPM", -1), ("CACHE_SEMANTIC_THRESHOLD", -0.01),
-     ("CACHE_SEMANTIC_THRESHOLD", 1.01)],
+    [
+        ("CHUNK_OVERLAP", 1000),
+        ("TEMPERATURE", -0.01),
+        ("TEMPERATURE", 2.01),
+        ("API_RATE_LIMIT_RPM", -1),
+        ("CACHE_SEMANTIC_THRESHOLD", -0.01),
+        ("CACHE_SEMANTIC_THRESHOLD", 1.01),
+    ],
 )
 def test_settings_reject_invalid_boundaries(monkeypatch, name, value):
     monkeypatch.setenv(name, str(value))
