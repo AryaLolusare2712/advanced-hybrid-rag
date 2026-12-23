@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 
+from src import api_metrics
 from src.api import _PIPELINE_REGISTRY, app
 from src.pipeline import RAGPipeline
 
@@ -161,6 +162,52 @@ def test_delete_document_returns_404_for_unknown_doc_id():
     response = client.delete("/documents/nonexistent_doc")
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    ("samples", "percentile", "expected"),
+    [
+        ([], 50, 0.0),
+        ([12.346], 90, 12.35),
+        ([10, 20, 40, 90], 50, 30.0),
+        ([10, 20, 40, 90], 90, 75.0),
+        ([10, 20, 40, 90], 99, 88.5),
+    ],
+)
+def test_compute_percentile(samples, percentile, expected):
+    assert api_metrics.compute_percentile(samples, percentile) == expected
+
+
+def test_prometheus_before_first_query():
+    # Other API tests record queries, so use a fresh set of counters.
+    metrics = {
+        "total_requests": 0,
+        "total_queries": 0,
+        "cache_hits": 0,
+        "total_uploads": 0,
+        "query_latency_sum_ms": 0.0,
+        "query_latencies_ms": [],
+        "query_latency_bucket_counts": [0] * len(api_metrics._QUERY_LATENCY_BUCKETS_MS),
+    }
+    snapshot = api_metrics.build_metrics_snapshot(loaded_documents=0, cache_stats={}, metrics=metrics)
+    lines = api_metrics.format_prometheus_metrics(snapshot).splitlines()
+    assert {
+        "# TYPE rag_api_queries_total counter",
+        "rag_api_queries_total 0",
+        "# TYPE rag_api_cache_hit_rate gauge",
+        "rag_api_cache_hit_rate 0.0",
+        "# TYPE rag_api_query_latency_ms summary",
+        'rag_api_query_latency_ms{quantile="0.5"} 0.0',
+        'rag_api_query_latency_ms{quantile="0.9"} 0.0',
+        'rag_api_query_latency_ms{quantile="0.99"} 0.0',
+        "rag_api_query_latency_ms_sum 0.0",
+        "rag_api_query_latency_ms_count 0",
+        "# TYPE rag_api_query_duration_ms histogram",
+        'rag_api_query_duration_ms_bucket{le="10"} 0',
+        'rag_api_query_duration_ms_bucket{le="+Inf"} 0',
+        "rag_api_query_duration_ms_sum 0.0",
+        "rag_api_query_duration_ms_count 0",
+    }.issubset(lines)
 
 
 def test_metrics_endpoint_reports_telemetry():
