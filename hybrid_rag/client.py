@@ -142,6 +142,21 @@ class HybridRAGClient(_BaseClient):
         resp.raise_for_status()
         return resp.json()
 
+    def list_jobs(self) -> list[dict[str, Any]]:
+        resp = self._client.get(self._url("/jobs"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        resp = self._client.get(self._url(f"/jobs/{job_id}"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    def delete_job(self, job_id: str) -> dict[str, Any]:
+        resp = self._client.delete(self._url(f"/jobs/{job_id}"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
+
 
 class AsyncHybridRAGClient(_BaseClient):
     """Asynchronous HTTP client for querying and SSE streaming against the Hybrid RAG API."""
@@ -219,6 +234,21 @@ class AsyncHybridRAGClient(_BaseClient):
                 if raw == "[DONE]":
                     break
                 yield json.loads(raw)
+
+    async def list_jobs(self) -> list[dict[str, Any]]:
+        resp = await self._client.get(self._url("/jobs"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_job(self, job_id: str) -> dict[str, Any]:
+        resp = await self._client.get(self._url(f"/jobs/{job_id}"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def delete_job(self, job_id: str) -> dict[str, Any]:
+        resp = await self._client.delete(self._url(f"/jobs/{job_id}"), headers=self._headers())
+        resp.raise_for_status()
+        return resp.json()
 
 
 __all__ = ["HybridRAGClient", "AsyncHybridRAGClient"]
