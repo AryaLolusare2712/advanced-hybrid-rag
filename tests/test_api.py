@@ -253,6 +253,20 @@ def test_api_rate_limit_enforced(monkeypatch):
     assert r2.status_code == 400
     assert r3.status_code == 429
 
+    # Allowed responses expose the limit and the decreasing remaining count,
+    # even though the upload itself is then rejected with a 400.
+    assert r1.headers["x-ratelimit-limit"] == "2"
+    assert r1.headers["x-ratelimit-remaining"] == "1"
+    assert r2.headers["x-ratelimit-limit"] == "2"
+    assert r2.headers["x-ratelimit-remaining"] == "0"
+
+    # The 429 exposes the same headers with nothing remaining, plus Retry-After.
+    assert r3.headers["x-ratelimit-limit"] == "2"
+    assert r3.headers["x-ratelimit-remaining"] == "0"
+    assert r3.headers["retry-after"] == "60"
+
+    _REQUEST_WINDOWS.clear()
+
 
 def test_stream_hides_internal_exception_details():
     from unittest.mock import MagicMock

@@ -432,3 +432,106 @@ def test_cli_query_empty_results_text_and_json(capsys, tmp_path, monkeypatch):
     assert cli_mod.main(["query", str(doc_path), "-q", "nothing", "--filter-file", "missing.pdf", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["sources"] == []
+
+
+def test_cli_config_json_output_hides_secret_values(capsys, tmp_path, monkeypatch):
+    import json
+
+    from src.config import settings
+
+    secrets = {
+        "GROQ_API_KEY": "groq_secret_value_123",
+        "LLM_API_KEY": "llm_secret_value_456",
+        "API_AUTH_TOKEN": "auth_secret_value_789",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_value_000")
+    monkeypatch.setattr(settings, "LLM_PROVIDER", "groq")
+    monkeypatch.setattr(settings, "CHROMA_DB_DIR", str(tmp_path / "chroma"))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("PLACEHOLDER=1\n", encoding="utf-8")
+
+    assert cli.main(["config", "--json"]) == 0
+    out = capsys.readouterr().out
+    for value in [*secrets.values(), "hf_secret_value_000"]:
+        assert value not in out
+
+    payload = json.loads(out)
+    assert payload["provider"] == "groq"
+    assert payload["provider_configured"] is True
+    assert payload["model"] == settings.active_model_name
+    assert payload["groq_model"] == settings.GROQ_MODEL
+    assert payload["embedding_model"] == settings.EMBEDDING_MODEL
+    assert payload["chroma_db_dir"] == str(tmp_path / "chroma")
+    assert payload["chunk_size"] == settings.CHUNK_SIZE
+    assert payload["chunk_overlap"] == settings.CHUNK_OVERLAP
+    assert payload["top_k_retrieval"] == settings.TOP_K_RETRIEVAL
+    assert payload["dense_k"] == settings.DENSE_K
+    assert payload["sparse_k"] == settings.SPARSE_K
+    assert payload["rerank_top_n"] == settings.RERANK_TOP_N
+    assert payload["dense_weight"] == settings.DENSE_WEIGHT
+    assert payload["sparse_weight"] == settings.SPARSE_WEIGHT
+    assert payload["temperature"] == settings.TEMPERATURE
+    assert payload["rate_limit_seconds"] == settings.RATE_LIMIT_SECONDS
+    assert payload["api_rate_limit_rpm"] == settings.API_RATE_LIMIT_RPM
+    assert payload["auth_configured"] is True
+    assert payload["groq_api_key_configured"] is True
+    assert payload["llm_api_key_configured"] is True
+    assert payload["api_auth_token_configured"] is True
+    assert payload["hf_token_configured"] is True
+    assert payload["env_file_present"] is True
+
+
+def test_cli_config_plain_output_hides_secret_values(capsys, tmp_path, monkeypatch):
+    from src.config import settings
+
+    secrets = {
+        "GROQ_API_KEY": "plain_groq_secret_123",
+        "LLM_API_KEY": "plain_llm_secret_456",
+        "API_AUTH_TOKEN": "plain_auth_secret_789",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setattr(settings, name, value)
+    monkeypatch.setenv("HF_TOKEN", "plain_hf_secret_000")
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.main(["config"]) == 0
+    out = capsys.readouterr().out
+    for value in [*secrets.values(), "plain_hf_secret_000"]:
+        assert value not in out
+    assert "provider:" in out
+    assert "embedding_model:" in out
+    assert "chroma_db_dir:" in out
+    assert "chunk_size:" in out
+    assert "top_k_retrieval:" in out
+    assert "temperature:" in out
+    assert "rate_limit_seconds:" in out
+    assert "auth_configured: True" in out
+    assert "groq_api_key_configured: True" in out
+    assert "llm_api_key_configured: True" in out
+    assert "api_auth_token_configured: True" in out
+    assert "hf_token_configured: True" in out
+    assert "env_file_present:" in out
+
+
+def test_cli_config_reports_unconfigured_secrets_as_false(capsys, tmp_path, monkeypatch):
+    import json
+
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    monkeypatch.setattr(settings, "API_AUTH_TOKEN", "")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.main(["config", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["auth_configured"] is False
+    assert payload["groq_api_key_configured"] is False
+    assert payload["llm_api_key_configured"] is False
+    assert payload["api_auth_token_configured"] is False
+    assert payload["hf_token_configured"] is False
+    assert payload["env_file_present"] is False
