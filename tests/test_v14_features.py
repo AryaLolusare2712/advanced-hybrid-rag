@@ -34,13 +34,21 @@ def test_llm_generation_recovers_after_transient_failures(monkeypatch):
     response = httpx.Response(503, request=request)
     error = httpx.HTTPStatusError("unavailable", request=request, response=response)
     client_mock = MagicMock()
-    client_mock.post.side_effect = [error, httpx.ConnectError("offline"), httpx.Response(
-        200, request=request, json={"choices": [{"message": {"content": "recovered"}}]}
-    )]
+    client_mock.post.side_effect = [
+        error,
+        httpx.ConnectError("offline"),
+        httpx.Response(
+            200,
+            request=request,
+            json={"choices": [{"message": {"content": "recovered"}}]},
+        ),
+    ]
     sleep_mock = MagicMock()
     monkeypatch.setattr("src.llm_providers._get_pooled_sync_client", lambda _: client_mock)
     monkeypatch.setattr("src.llm_providers.sleep", sleep_mock)
-    model = OpenAICompatibleChatModel(model_name="test", base_url="https://example.test", max_retries=2)
+    model = OpenAICompatibleChatModel(
+        model_name="test", base_url="https://example.test", max_retries=2
+    )
 
     result = model._generate([HumanMessage(content="hello")])
 
@@ -56,7 +64,9 @@ def test_llm_generation_does_not_retry_unauthorized(monkeypatch):
     sleep_mock = MagicMock()
     monkeypatch.setattr("src.llm_providers._get_pooled_sync_client", lambda _: client_mock)
     monkeypatch.setattr("src.llm_providers.sleep", sleep_mock)
-    model = OpenAICompatibleChatModel(model_name="test", base_url="https://example.test", max_retries=2)
+    model = OpenAICompatibleChatModel(
+        model_name="test", base_url="https://example.test", max_retries=2
+    )
 
     with pytest.raises(httpx.HTTPStatusError) as exc:
         model._generate([HumanMessage(content="hello")])
