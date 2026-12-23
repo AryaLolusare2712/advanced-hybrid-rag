@@ -108,6 +108,7 @@ def test_mcp_server_stdio_roundtrip_and_security_rejection():
     assert lines[1]["id"] == 11
     assert lines[1]["result"]["isError"] is True
 
+
 def test_mcp_server_query_documents_top_n_bounds(monkeypatch):
     pipe = _make_mock_pipeline()
     server = HybridRAGMCPServer(pipeline=pipe)

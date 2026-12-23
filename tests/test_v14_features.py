@@ -378,10 +378,10 @@ def test_hybrid_rag_http_client_sync_and_async():
     asyncio.run(_run_async())
 
 
-
 def test_cli_query_filter_file_and_json_output(capsys, tmp_path, monkeypatch):
     import json
     from unittest.mock import MagicMock
+
     import hybrid_rag.cli as cli_mod
 
     mock_pipeline = MagicMock()
@@ -400,9 +400,7 @@ def test_cli_query_filter_file_and_json_output(capsys, tmp_path, monkeypatch):
     doc_path = tmp_path / "handbook.pdf"
     doc_path.write_text("dummy content", encoding="utf-8")
 
-    exit_code = cli_mod.main(
-        ["query", str(doc_path), "-q", "policy", "--filter-file", "handbook.pdf", "--json"]
-    )
+    exit_code = cli_mod.main(["query", str(doc_path), "-q", "policy", "--filter-file", "handbook.pdf", "--json"])
 
     assert exit_code == 0
     mock_pipeline.retrieve_chunks.assert_called_once_with("policy", doc_filter=["handbook.pdf"])
@@ -415,6 +413,7 @@ def test_cli_query_filter_file_and_json_output(capsys, tmp_path, monkeypatch):
 def test_cli_query_empty_results_text_and_json(capsys, tmp_path, monkeypatch):
     import json
     from unittest.mock import MagicMock
+
     import hybrid_rag.cli as cli_mod
 
     mock_pipeline = MagicMock()
