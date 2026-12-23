@@ -34,6 +34,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
         curl \
     && rm -rf /var/lib/apt/lists/* \
     && /usr/local/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && rm -rf /usr/local/lib/python3.12/ensurepip \
     && useradd --create-home --uid 10001 --shell /bin/bash appuser
 
 COPY --from=builder /opt/venv /opt/venv
