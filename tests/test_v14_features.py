@@ -47,7 +47,7 @@ def test_llm_generation_recovers_after_transient_failures(monkeypatch):
     monkeypatch.setattr("src.llm_providers._get_pooled_sync_client", lambda _: client_mock)
     monkeypatch.setattr("src.llm_providers.sleep", sleep_mock)
     model = OpenAICompatibleChatModel(
-        model_name="test", base_url="https://example.test", max_retries=2
+        model_name="test", base_url="https://example.test", max_retries=2,
     )
 
     result = model._generate([HumanMessage(content="hello")])
@@ -65,7 +65,7 @@ def test_llm_generation_does_not_retry_unauthorized(monkeypatch):
     monkeypatch.setattr("src.llm_providers._get_pooled_sync_client", lambda _: client_mock)
     monkeypatch.setattr("src.llm_providers.sleep", sleep_mock)
     model = OpenAICompatibleChatModel(
-        model_name="test", base_url="https://example.test", max_retries=2
+        model_name="test", base_url="https://example.test", max_retries=2,
     )
 
     with pytest.raises(httpx.HTTPStatusError) as exc:
