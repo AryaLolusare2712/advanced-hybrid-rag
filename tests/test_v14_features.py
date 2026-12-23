@@ -381,69 +381,55 @@ def test_hybrid_rag_http_client_sync_and_async():
 
 def test_cli_query_filter_file_and_json_output(capsys, tmp_path, monkeypatch):
     import json
+    from unittest.mock import MagicMock
+    import hybrid_rag.cli as cli_mod
 
-    filter_file = tmp_path / "filters.json"
-    filter_file.write_text(json.dumps({"source": "handbook.pdf"}), encoding="utf-8")
-    calls = {}
+    mock_pipeline = MagicMock()
+    mock_pipeline.doc_id = "test_doc_id"
+    mock_pipeline.last_retrieval_meta = {}
+    mock_pipeline.retrieve_chunks.return_value = [
+        Document(
+            page_content="Policy text",
+            metadata={"source_file": "handbook.pdf", "page_number": 2},
+        )
+    ]
+    mock_pipeline.stream_answer.return_value = iter(["Policy answer"])
 
-    class FakePipeline:
-        def retrieve(self, query, **kwargs):
-            calls["query"] = query
-            calls.update(kwargs)
-            return [
-                Document(
-                    page_content="Policy text",
-                    metadata={"source": "handbook.pdf", "page": 2},
-                )
-            ]
+    monkeypatch.setattr("src.pipeline.RAGPipeline", lambda *args, **kwargs: mock_pipeline)
 
-    monkeypatch.setattr(cli, "_get_pipeline", lambda: FakePipeline())
+    doc_path = tmp_path / "handbook.pdf"
+    doc_path.write_text("dummy content", encoding="utf-8")
 
-    exit_code = cli.main(
-        ["query", "policy", "--filter-file", str(filter_file), "--json", "--top-k", "3"]
+    exit_code = cli_mod.main(
+        ["query", str(doc_path), "-q", "policy", "--filter-file", "handbook.pdf", "--json"]
     )
 
     assert exit_code == 0
-    assert calls == {
-        "query": "policy",
-        "top_k": 3,
-        "filters": {"source": "handbook.pdf"},
-    }
+    mock_pipeline.retrieve_chunks.assert_called_once_with("policy", doc_filter=["handbook.pdf"])
     payload = json.loads(capsys.readouterr().out)
-    assert payload == [
-        {
-            "content": "Policy text",
-            "metadata": {"source": "handbook.pdf", "page": 2},
-        }
-    ]
+    assert payload["question"] == "policy"
+    assert payload["answer"] == "Policy answer"
+    assert payload["sources"][0]["file"] == "handbook.pdf"
 
 
-def test_cli_query_empty_results_text_and_json(capsys, monkeypatch):
+def test_cli_query_empty_results_text_and_json(capsys, tmp_path, monkeypatch):
     import json
+    from unittest.mock import MagicMock
+    import hybrid_rag.cli as cli_mod
 
-    class FakePipeline:
-        def retrieve(self, query, **kwargs):
-            return []
+    mock_pipeline = MagicMock()
+    mock_pipeline.doc_id = "test_doc_id"
+    mock_pipeline.last_retrieval_meta = {}
+    mock_pipeline.retrieve_chunks.return_value = []
 
-    monkeypatch.setattr(cli, "_get_pipeline", lambda: FakePipeline())
+    monkeypatch.setattr("src.pipeline.RAGPipeline", lambda *args, **kwargs: mock_pipeline)
 
-    assert cli.main(["query", "nothing"]) == 0
-    assert "No results." in capsys.readouterr().out
+    doc_path = tmp_path / "doc.pdf"
+    doc_path.write_text("dummy content", encoding="utf-8")
 
-    assert cli.main(["query", "nothing", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == []
+    assert cli_mod.main(["query", str(doc_path), "-q", "nothing", "--filter-file", "missing.pdf"]) == 0
+    assert "couldn't find" in capsys.readouterr().out
 
-
-def test_cli_query_rejects_missing_and_non_object_filter_file(capsys, tmp_path, monkeypatch):
-    import json
-
-    monkeypatch.setattr(cli, "_get_pipeline", lambda: MagicMock())
-
-    missing = tmp_path / "missing.json"
-    assert cli.main(["query", "policy", "--filter-file", str(missing)]) == 2
-    assert "error:" in capsys.readouterr().err
-
-    filter_file = tmp_path / "filters.json"
-    filter_file.write_text(json.dumps(["handbook.pdf"]), encoding="utf-8")
-    assert cli.main(["query", "policy", "--filter-file", str(filter_file)]) == 2
-    assert "must contain a JSON object" in capsys.readouterr().err
+    assert cli_mod.main(["query", str(doc_path), "-q", "nothing", "--filter-file", "missing.pdf", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sources"] == []
