@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /build
 
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    build-essential \
+        build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python -m venv /opt/venv
@@ -31,12 +31,14 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    curl \
+        curl \
     && rm -rf /var/lib/apt/lists/* \
+    && /usr/local/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
     && useradd --create-home --uid 10001 --shell /bin/bash appuser
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appuser . .
+
 RUN pip install --no-cache-dir --no-deps --editable . && \
     mkdir -p /app/data /app/chroma_db && \
     chown -R appuser:appuser /app/data /app/chroma_db
