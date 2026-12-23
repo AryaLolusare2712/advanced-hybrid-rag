@@ -5,9 +5,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_checker():
-    spec = importlib.util.spec_from_file_location(
-        "check_version", ROOT / "scripts" / "check_version.py"
-    )
+    spec = importlib.util.spec_from_file_location("check_version", ROOT / "scripts" / "check_version.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
